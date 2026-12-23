@@ -7629,8 +7629,9 @@ namespace FileTrayLayout {
     constexpr float kScrollbarGap = 5.0f;      // from the rows' right edge to the scrollbar
 
     // Distance from the content rect's right edge to the pager's right edge.
+    // Header buttons are: bin, paste, add (three buttons, two gaps).
     constexpr float PagerRightInset() {
-        return kPadX + 2.0f * kClearBtnSize + kPasteBtnGap + kPagerGapToPaste;
+        return kPadX + 3.0f * kClearBtnSize + 2.0f * kPasteBtnGap + kPagerGapToPaste;
     }
     constexpr float PagerWidth() { return kPagerBtnSize * 2.0f + kPagerLabelW; }
 
@@ -8170,6 +8171,7 @@ struct Settings {
     bool fileTrayPersist = true;   // Modules.FileTrayPersist
     bool fileTrayPager = true;     // Modules.FileTrayNavigation: show the < 1/4 > pager
     bool fileTrayScroll = false;   // Modules.FileTrayNavigation: wheel scrolling + scrollbar
+    bool fileTrayInternalStorage = false;  // Modules.FileTrayStorageMode=internal: owned copies
 
 
     // ── Media auto-expand exclusions (#62) ───────────────────────────────────
@@ -8591,14 +8593,17 @@ struct MicMuteSnapshot {
 // One file parked on the island's shelf (#33). Kept deliberately small: the
 // tray holds references, never copies of the files themselves.
 struct FileTrayItem {
-    std::wstring path;
-    std::wstring name;
+    std::wstring path;        // current file path (original, stored copy or pasted PNG)
+    std::wstring name;        // display name (original name for internal copies)
+    std::wstring sourcePath;  // original path when path is an owned internal copy
     uint64_t sizeBytes = 0;
     bool isDirectory = false;
-    bool isText = false;     // a pasted text snippet rather than a file reference
-    std::wstring text;       // full snippet when isText is set
+    bool isText = false;      // a pasted text snippet rather than a file reference
+    bool storedCopy = false;  // path is an owned copy under the File Tray storage folder
+    bool missing = false;     // source/copy is no longer reachable
+    std::wstring text;        // full snippet when isText is set
     PixelsRef icon;
-    bool selected = false;   // picked with Ctrl+click: the header button removes the picked ones
+    bool selected = false;    // picked with Ctrl+click: the header button removes the picked ones
 };
 
 // One entry of the Clipboard tab, with what its row shows.
@@ -9021,6 +9026,12 @@ std::atomic<int> g_hoveredFileTrayAction = -1;  // -2 = bin, -3 = paste, -4 = pr
 std::atomic<int> g_fileTrayScroll{0};           // index of the first visible row (newest-first order)
 std::atomic<bool> g_fileTrayPagerOn{true};      // Modules.FileTrayNavigation: pager shown
 std::atomic<bool> g_fileTrayWheelOn{false};     // Modules.FileTrayNavigation: wheel scroll + scrollbar
+std::atomic<int> g_trayCopyingCount{0};         // queued/in-progress internal storage copies
+std::mutex g_trayStatusMutex;
+std::wstring g_trayStatusText;
+double g_trayStatusUntil = 0.0;
+bool g_trayStatusError = false;
+std::atomic<bool> g_trayHotkeyActive{false};    // Ctrl+C/Ctrl+V belong to File Tray only while it is open
 // Clipboard tab (window thread).
 std::atomic<int> g_clipFirst{0};          // the first entry shown (the wheel scrolls the list)
 std::atomic<int> g_clipHoverRow{-1};      // shown row under the mouse
@@ -10530,6 +10541,22 @@ bool FileTrayPasteHitTest(const MediaContentPoint& pt) {
            pt.y >= top - kSlop && pt.y <= bottom + kSlop;
 }
 
+// The "Add files" button sits left of Paste in the File Tray header.
+bool FileTrayAddHitTest(const MediaContentPoint& pt) {
+    if (!pt.valid || pt.height <= MediaLayout::kExpandedMinHeight) {
+        return false;
+    }
+    constexpr float kSlop = 3.0f;
+    const float pasteRight = pt.width - FileTrayLayout::kPadX - FileTrayLayout::kClearBtnSize -
+                             FileTrayLayout::kPasteBtnGap;
+    const float right = pasteRight - FileTrayLayout::kClearBtnSize - FileTrayLayout::kPasteBtnGap;
+    const float left = right - FileTrayLayout::kClearBtnSize;
+    const float top = FileTrayLayout::kClearBtnTop;
+    const float bottom = top + FileTrayLayout::kClearBtnSize;
+    return pt.x >= left - kSlop && pt.x <= right + kSlop &&
+           pt.y >= top - kSlop && pt.y <= bottom + kSlop;
+}
+
 
 // Clipboard tab: the shown row under a content point (0 = the top one shown), or -1.
 int ClipRowAt(const MediaContentPoint& pt, int shownCount) {
@@ -11538,8 +11565,14 @@ void LoadSettings() {
 
     // ── File tray (#33) ──────────────────────────────────────────────────────
     next.fileTrayModule = Wh_GetIntSetting(L"Modules.FileTrayModule") != 0;
-    next.fileTrayMaxItems = ClampInt(Wh_GetIntSetting(L"Modules.FileTrayMaxItems"), 1, 25);
-    next.fileTrayPersist = Wh_GetIntSetting(L"Modules.FileTrayPersist") != 0;
+    {
+        const std::wstring maxRaw = GetStringSettingCopy(L"Modules.FileTrayMaxItems");
+        next.fileTrayMaxItems = ClampInt(maxRaw.empty() ? 10 : _wtoi(maxRaw.c_str()), 1, 25);
+        const std::wstring persistRaw = GetStringSettingCopy(L"Modules.FileTrayPersist");
+        next.fileTrayPersist = persistRaw.empty() ? true : (persistRaw != L"0" && _wcsicmp(persistRaw.c_str(), L"false") != 0);
+        const std::wstring storeMode = GetStringSettingCopy(L"Modules.FileTrayStorageMode");
+        next.fileTrayInternalStorage = EqualsNoCase(storeMode, L"internal");
+    }
     {
         // "pager" (default, also used for an unknown value), "scroll" or "both".
         const std::wstring nav = GetStringSettingCopy(L"Modules.FileTrayNavigation");
@@ -11705,10 +11738,10 @@ void LoadSettings() {
                                                           : (mediaTabLyricsSetting != 0);
     }
     next.autoDpiScale = Wh_GetIntSetting(L"Appearance.AutoDpiScale") != 0;
-    next.offsetX = Wh_GetIntSetting(L"Appearance.OffsetX");
-    next.offsetY = Wh_GetIntSetting(L"Appearance.OffsetY");
+    next.offsetX = ClampInt(Wh_GetIntSetting(L"Appearance.OffsetX"), -600, 600);
+    next.offsetY = ClampInt(Wh_GetIntSetting(L"Appearance.OffsetY"), -200, 400);
     next.separateExpandedOffsetY = Wh_GetIntSetting(L"Appearance.SeparateExpandedOffsetY") != 0;
-    next.offsetYExpanded = Wh_GetIntSetting(L"Appearance.OffsetYExpanded");
+    next.offsetYExpanded = ClampInt(Wh_GetIntSetting(L"Appearance.OffsetYExpanded"), -200, 400);
 
 
     // Appearance.ShapeStyle is the single source of truth for the island style
@@ -11987,7 +12020,6 @@ void LoadSettings() {
     next.brightness = false;
     next.battery = false;
     next.capsLock = false;
-    next.fileTrayModule = false;
     next.notificationBanners = false;
     next.doNotDisturbIndicator = false;
     next.quickLookup = false;
@@ -12679,6 +12711,22 @@ StageLayout ComputeStageLayout(const Settings& settings, float pillW, float pill
             break;
     }
     s.origin.x += settings.offsetX;
+    // Position offsets must never push the visible island off the work area
+    // (small displays, strong user offsets, or a pill growing during hover).
+    // Clamp the pill itself while keeping the fixed stage anchored as before.
+    const float pillScreenLeft = static_cast<float>(s.origin.x) + s.pillLeft;
+    const float maxPillLeft = std::max(static_cast<float>(work.left), static_cast<float>(work.right) - pillW);
+    const float clampedPillLeft = std::clamp(pillScreenLeft, static_cast<float>(work.left), maxPillLeft);
+    s.origin.x += static_cast<int>(std::lround(clampedPillLeft - pillScreenLeft));
+    // Keep the fixed stage itself on the monitor too (invisible render padding
+    // would otherwise stick out past the left/right work edge and could be
+    // captured by multi-monitor window overlays). Compensate pillLeft so the
+    // visible island does not move by this clamp.
+    if (s.width <= workW) {
+        const int clampedOriginX = ClampInt(s.origin.x, work.left, work.right - s.width);
+        s.pillLeft += static_cast<float>(s.origin.x - clampedOriginX);
+        s.origin.x = clampedOriginX;
+    }
 
     // Vertical. Bottom positions keep the pill's bottom edge fixed, so it grows upward.
     const int offsetY = ResolveOffsetY(pillH + kRenderPadY * 2.0f);
@@ -12688,6 +12736,16 @@ StageLayout ComputeStageLayout(const Settings& settings, float pillW, float pill
     } else {
         s.origin.y = (flushTop ? work.top : work.top + 8) + offsetY;
         s.pillTop = flushTop ? 0.0f : kRenderPadY;
+    }
+    const float pillScreenTop = static_cast<float>(s.origin.y) + s.pillTop;
+    const float maxPillTop = std::max(static_cast<float>(work.top), static_cast<float>(work.bottom) - pillH);
+    const float clampedPillTop = std::clamp(pillScreenTop, static_cast<float>(work.top), maxPillTop);
+    s.origin.y += static_cast<int>(std::lround(clampedPillTop - pillScreenTop));
+    const int workH = work.bottom - work.top;
+    if (s.height <= workH) {
+        const int clampedOriginY = ClampInt(s.origin.y, work.top, work.bottom - s.height);
+        s.pillTop += static_cast<float>(s.origin.y - clampedOriginY);
+        s.origin.y = clampedOriginY;
     }
     return s;
 }
@@ -12850,6 +12908,8 @@ RECT GetIslandDockRect() {
     // The dock rect is the hover target for a hidden island, which is always in
     // its collapsed state, so it follows the collapsed offset.
     y += CurrentSettings()->offsetY;
+    x = ClampInt(x, static_cast<int>(work.left), std::max(static_cast<int>(work.left), static_cast<int>(work.right) - dockWidth));
+    y = ClampInt(y, static_cast<int>(work.top), std::max(static_cast<int>(work.top), static_cast<int>(work.bottom) - dockHeight));
 
     RECT r;
     r.left = x;
@@ -19494,16 +19554,6 @@ static void GetNetworkUsage(float& outUpMbps, float& outDownMbps) {
 void ApplyVolumeReading(float level, bool muted, bool canSurface) {
     const int percent = ClampInt(static_cast<int>(level * 100.0f + 0.5f), 0, 100);
 
-    // While the volume scene tab is showing, the scene's own display is the
-    // source of truth for volume; the transient volume OSD would yank the
-    // pill back to the compact overlay, so don't surface it there.
-    bool suppressVolumeOsd = false;
-    if (canSurface) {
-        const Settings volumeSceneSettings = GetSettingsCopy();
-        const int volumeTab = VolumeTabIndex(volumeSceneSettings);
-        suppressVolumeOsd = volumeTab >= 0 && NormalizedTabIndex(volumeSceneSettings) == volumeTab;
-    }
-
     bool flyoutEnabled = false;
     {
         std::lock_guard settingsLock(g_settingsMutex);
@@ -19519,7 +19569,7 @@ void ApplyVolumeReading(float level, bool muted, bool canSurface) {
         g_state.system.volumeMuted = muted;
         g_state.muted = muted;
 
-        if (canSurface && changed && flyoutEnabled && !suppressVolumeOsd) {
+        if (canSurface && changed && flyoutEnabled) {
             surfaced = !g_state.volume.active;
             g_state.volume.active = true;
             g_state.volume.percent = percent;
@@ -19529,8 +19579,13 @@ void ApplyVolumeReading(float level, bool muted, bool canSurface) {
         }
     }
 
-    // Only the first step nudges; nudging on every step made the pill bounce.
+    // The Audio Scene dashboard reads AudioScene's snapshot; keep it in step
+    // immediately instead of waiting for the 250 ms background refresh.
+    AudioScene::ApplySystemReading(percent, muted);
+
     if (surfaced) {
+        g_layoutDirty = true;
+        // Only the first step nudges; nudging on every step made the pill bounce.
         TriggerNudge();
     }
 }
@@ -27664,6 +27719,35 @@ class Renderer {
                           brush.Get(), stroke * 0.85f, round.Get());
     }
 
+    // Plus/folder-add glyph for the "Добавить файлы" button in the File Tray header.
+    void DrawTrayAddButton(D2D1_RECT_F box, bool hovered) {
+        const float s = box.right - box.left;
+        const D2D1_POINT_2F c = D2D1::Point2F((box.left + box.right) * 0.5f,
+                                              (box.top + box.bottom) * 0.5f);
+        if (hovered) {
+            ComPtr<ID2D1SolidColorBrush> bg;
+            if (SUCCEEDED(target_->CreateSolidColorBrush(
+                    WithAlpha(material_.accent, 0.20f * settingsOpacity_), &bg)) && bg) {
+                target_->FillRoundedRectangle(D2D1::RoundedRect(box, s * 0.32f, s * 0.32f), bg.Get());
+            }
+        }
+        D2D1_COLOR_F ink = hovered ? material_.accent : material_.textSecondary;
+        ink.a *= settingsOpacity_;
+        ComPtr<ID2D1SolidColorBrush> brush;
+        if (FAILED(target_->CreateSolidColorBrush(ink, &brush)) || !brush) return;
+        ComPtr<ID2D1StrokeStyle> round;
+        d2dFactory_->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                        D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
+            nullptr, 0, &round);
+        const float stroke = std::max(1.6f, 0.10f * s);
+        const float arm = 0.24f * s;
+        target_->DrawLine(D2D1::Point2F(c.x - arm, c.y), D2D1::Point2F(c.x + arm, c.y),
+                          brush.Get(), stroke, round.Get());
+        target_->DrawLine(D2D1::Point2F(c.x, c.y - arm), D2D1::Point2F(c.x, c.y + arm),
+                          brush.Get(), stroke, round.Get());
+    }
+
     // Small round "x" at the right end of a File Tray row.
     void DrawTrayRemoveButton(D2D1_POINT_2F c, float size, bool hovered, bool rowHovered) {
         const D2D1_COLOR_F danger = D2D1::ColorF(1.0f, 0.38f, 0.36f, 1.0f);
@@ -27889,17 +27973,56 @@ class Renderer {
         const float pasteGap = FileTrayLayout::kPasteBtnGap * scale;
         const D2D1_RECT_F pasteBox = D2D1::RectF(clearBox.left - pasteGap - clearSize, clearTop,
                                                  clearBox.left - pasteGap, clearTop + clearSize);
+        const D2D1_RECT_F addBox = D2D1::RectF(pasteBox.left - pasteGap - clearSize, clearTop,
+                                               pasteBox.left - pasteGap, clearTop + clearSize);
         const int trayAction = g_hoveredFileTrayAction.load(std::memory_order_relaxed);
+        const int hoveredRowIdx = g_hoveredFileTrayRow.load(std::memory_order_relaxed);
         size_t picked = 0;
         for (const FileTrayItem& item : state.fileTrayItems) picked += item.selected ? 1 : 0;
 
-        if (total > 0 && smallTextFormat_) {
-            // The count, or what the header button under the mouse would do.
-            wchar_t countBuf[64] = {};
+        const int copyingNow = g_trayCopyingCount.load(std::memory_order_relaxed);
+        std::wstring statusText;
+        bool statusError = false;
+        {
+            std::lock_guard lock(g_trayStatusMutex);
+            if (NowSeconds() < g_trayStatusUntil) {
+                statusText = g_trayStatusText;
+                statusError = g_trayStatusError;
+            }
+        }
+        const std::wstring* hoveredName = nullptr;
+        if (hoveredRowIdx >= 0 && trayAction == -1 && total > 0) {
+            const int scrollOffset = FileTrayScrollOffset(static_cast<int>(total));
+            if (hoveredRowIdx < FileTrayLayout::VisibleRowCapacity((rect.bottom - rect.top) / scale)) {
+                const size_t idx = total - 1 - static_cast<size_t>(hoveredRowIdx + scrollOffset);
+                if (idx < total) hoveredName = &state.fileTrayItems[idx].name;
+            }
+        }
+
+        if ((total > 0 || copyingNow > 0 || !statusText.empty()) && smallTextFormat_) {
+            // Count, hovered full name, or the active copy/error status.
+            wchar_t countBuf[512] = {};
             bool accent = picked > 0;
-            if (trayAction == -2) {
+            bool danger = false;
+            if (trayAction == -6) {
+                wcscpy_s(countBuf, L"Добавить файлы");
+                accent = true;
+            } else if (trayAction == -3) {
+                wcscpy_s(countBuf, L"Вставить из буфера");
+                accent = true;
+            } else if (trayAction == -2) {
                 if (picked) swprintf_s(countBuf, Loc(L"Remove %zu"), picked);
                 else wcscpy_s(countBuf, Loc(L"Clear all"));
+            } else if (copyingNow > 0) {
+                swprintf_s(countBuf, L"Копирование… %d", copyingNow);
+                accent = true;
+            } else if (!statusText.empty()) {
+                wcscpy_s(countBuf, statusText.c_str());
+                danger = statusError;
+                accent = !statusError;
+            } else if (hoveredName && !hoveredName->empty()) {
+                wcsncpy_s(countBuf, hoveredName->c_str(), _TRUNCATE);
+                accent = true;
             } else if (picked) {
                 swprintf_s(countBuf, Loc(L"%zu picked"), picked);
             } else {
@@ -27910,19 +28033,25 @@ class Renderer {
             const float countRight = pagerOn
                 ? rect.right - (FileTrayLayout::PagerRightInset() +
                                 FileTrayLayout::PagerWidth() + 8.0f) * scale
-                : pasteBox.left - 8.0f * scale;
-            const D2D1_RECT_F countRect = D2D1::RectF(headerRect.left, headerRect.top,
+                : addBox.left - 8.0f * scale;
+            const D2D1_RECT_F countRect = D2D1::RectF(headerRect.left + 54.0f * scale, headerRect.top,
                                                       countRight, headerRect.bottom);
             smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
             ID2D1SolidColorBrush* ink = accent ? accentBrush_.Get() : mutedBrush_.Get();
             ink->SetOpacity(accent ? 0.95f : 0.75f);
+            ComPtr<ID2D1SolidColorBrush> dangerBrush;
+            if (danger && SUCCEEDED(target_->CreateSolidColorBrush(
+                    D2D1::ColorF(1.0f, 0.38f, 0.36f, 0.95f * settingsOpacity_), &dangerBrush)) && dangerBrush) {
+                ink = dangerBrush.Get();
+            }
             target_->DrawTextW(countBuf, static_cast<UINT32>(wcslen(countBuf)),
                                smallTextFormat_.Get(), countRect, ink,
-                               D2D1_DRAW_TEXT_OPTIONS_NONE);
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
             accentBrush_->SetOpacity(1.0f);
             smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
+        DrawTrayAddButton(addBox, trayAction == -6);
         DrawTrayPasteButton(pasteBox, trayAction == -3);
         DrawTrayBinButton(clearBox, total > 0, trayAction == -2);
         if (settings.fileTrayPager && static_cast<int>(total) > FileTrayRestCapacity()) {
@@ -27980,15 +28109,18 @@ class Renderer {
             DrawCard(row, 9.0f * scale, hovered);
             if (item.selected) DrawPickedRow(row, 9.0f * scale);
 
+            const bool missing = item.missing;
             // Real shell icon when we managed to extract one, otherwise a glyph.
             const D2D1_RECT_F iconRect = D2D1::RectF(row.left + 8.0f * scale, row.top + 6.0f * scale,
                                                       row.left + 26.0f * scale, row.bottom - 6.0f * scale);
             if (item.icon) {
-                DrawBitmapPixels(*item.icon, iconRect, fileTrayIconBitmap_, fileTrayIconGeneration_, 0.98f);
+                DrawBitmapPixels(*item.icon, iconRect, fileTrayIconBitmap_, fileTrayIconGeneration_,
+                                 missing ? 0.38f : 0.98f);
             } else if (iconFormat_) {
                 const wchar_t* glyph = item.isText ? L"\uE8D2"
-                                                   : (item.isDirectory ? L"\uE8B7" : L"\uE7C3");
-                accentBrush_->SetOpacity(0.85f);
+                                                   : (missing ? L"\uE783"
+                                                              : (item.isDirectory ? L"\uE8B7" : L"\uE7C3"));
+                accentBrush_->SetOpacity(missing ? 0.38f : 0.85f);
                 target_->DrawTextW(glyph, 1, iconFormat_.Get(), iconRect, accentBrush_.Get(),
                                    D2D1_DRAW_TEXT_OPTIONS_NONE);
                 accentBrush_->SetOpacity(1.0f);
@@ -27997,8 +28129,6 @@ class Renderer {
             wchar_t sizeBuf[40] = {};
             if (item.isText) {
                 swprintf_s(sizeBuf, L"%zu ch", item.text.size());
-            } else if (item.isDirectory) {
-                wcscpy_s(sizeBuf, L"—");
             } else if (item.sizeBytes >= 1073741824ull) {
                 swprintf_s(sizeBuf, L"%.1f GB", static_cast<double>(item.sizeBytes) / 1073741824.0);
             } else if (item.sizeBytes >= 1048576ull) {
@@ -28007,6 +28137,22 @@ class Renderer {
                 swprintf_s(sizeBuf, L"%.0f KB", static_cast<double>(item.sizeBytes) / 1024.0);
             } else {
                 swprintf_s(sizeBuf, L"%llu B", static_cast<unsigned long long>(item.sizeBytes));
+            }
+
+            std::wstring rightText;
+            bool rightDanger = false;
+            if (item.isText) {
+                rightText = sizeBuf;
+            } else if (missing) {
+                rightText = L"Недоступен";
+                rightDanger = true;
+            } else if (item.isDirectory) {
+                rightText = L"Папка";
+            } else {
+                std::wstring ext = TransferCore::ExtensionOf(item.name);
+                for (wchar_t& ch : ext) ch = static_cast<wchar_t>(towupper(ch));
+                if (!ext.empty() && ext.size() <= 6) rightText = ext + L" · ";
+                rightText += sizeBuf;
             }
 
             const float removeSize = FileTrayLayout::kRemoveBtnSize * scale;
@@ -28018,23 +28164,45 @@ class Renderer {
                                                (row.top + row.bottom) * 0.5f),
                                  removeSize, removeHovered, hovered);
 
-            const float sizeW = 66.0f * scale;
+            const float sizeW = 108.0f * scale;
             const D2D1_RECT_F nameRect = D2D1::RectF(row.left + 32.0f * scale, row.top,
                                                       row.right - removeSpace - sizeW - 4.0f * scale, row.bottom);
             if (smallTextFormat_) {
                 smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                textBrush_->SetOpacity(0.94f);
-                target_->DrawTextW(item.name.c_str(), static_cast<UINT32>(item.name.size()),
-                                   smallTextFormat_.Get(), nameRect, textBrush_.Get(),
-                                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                smallTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (dwriteFactory_ && SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(smallTextFormat_.Get(), &ellipsis))) {
+                    DWRITE_TRIMMING oldTrim = {};
+                    ComPtr<IDWriteInlineObject> oldSign;
+                    smallTextFormat_->GetTrimming(&oldTrim, &oldSign);
+                    smallTextFormat_->SetTrimming(&trim, ellipsis.Get());
+                    textBrush_->SetOpacity(missing ? 0.55f : 0.94f);
+                    target_->DrawTextW(item.name.c_str(), static_cast<UINT32>(item.name.size()),
+                                       smallTextFormat_.Get(), nameRect, textBrush_.Get(),
+                                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    smallTextFormat_->SetTrimming(&oldTrim, oldSign.Get());
+                } else {
+                    textBrush_->SetOpacity(missing ? 0.55f : 0.94f);
+                    target_->DrawTextW(item.name.c_str(), static_cast<UINT32>(item.name.size()),
+                                       smallTextFormat_.Get(), nameRect, textBrush_.Get(),
+                                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
 
                 const D2D1_RECT_F sizeRect = D2D1::RectF(row.right - removeSpace - sizeW, row.top,
                                                           row.right - removeSpace, row.bottom);
                 smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                ComPtr<ID2D1SolidColorBrush> dangerBrush;
+                ID2D1SolidColorBrush* sideInk = mutedBrush_.Get();
                 mutedBrush_->SetOpacity(0.70f);
-                target_->DrawTextW(sizeBuf, static_cast<UINT32>(wcslen(sizeBuf)),
-                                   smallTextFormat_.Get(), sizeRect, mutedBrush_.Get(),
-                                   D2D1_DRAW_TEXT_OPTIONS_NONE);
+                if (rightDanger && SUCCEEDED(target_->CreateSolidColorBrush(
+                        D2D1::ColorF(1.0f, 0.38f, 0.36f, 0.90f * settingsOpacity_), &dangerBrush)) && dangerBrush) {
+                    sideInk = dangerBrush.Get();
+                }
+                target_->DrawTextW(rightText.c_str(), static_cast<UINT32>(rightText.size()),
+                                   smallTextFormat_.Get(), sizeRect, sideInk,
+                                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                mutedBrush_->SetOpacity(0.75f);
                 smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             }
@@ -35806,6 +35974,8 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
 }
 
 constexpr UINT WM_APP_CAPSLOCK = WM_APP + 0x444;
+constexpr UINT WM_APP_TRAY_COPY = WM_APP + 0x456;
+constexpr UINT WM_APP_TRAY_PASTE = WM_APP + 0x457;
 HHOOK g_keyboardHook = nullptr;
 HANDLE g_keyboardThread = nullptr;
 DWORD g_keyboardThreadId = 0;
@@ -35837,6 +36007,22 @@ static void PublishLockToggles() {
 }
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
+        if (g_trayHotkeyActive.load(std::memory_order_relaxed) &&
+            (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
+            const auto* kbd = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+            const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (ctrl && !alt && !shift && kbd && kbd->vkCode == 'C') {
+                if (HWND hwnd = g_hwnd) PostMessageW(hwnd, WM_APP_TRAY_COPY, 0, 0);
+                return 1;
+            }
+            if (ctrl && !alt && !shift && kbd && kbd->vkCode == 'V' &&
+                IsClipboardFormatAvailable(CF_HDROP)) {
+                if (HWND hwnd = g_hwnd) PostMessageW(hwnd, WM_APP_TRAY_PASTE, 0, 0);
+                return 1;
+            }
+        }
         if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
             auto* kbd = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
             if (kbd->vkCode == VK_CAPITAL || kbd->vkCode == VK_NUMLOCK) {
@@ -35873,7 +36059,7 @@ DWORD WINAPI KeyboardThreadProc(void*) {
     lastLockToggles = ReadLockToggles();
     bool quit = false;
     while (!quit && WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
-        const bool wanted = CapsLockHookWanted();
+        const bool wanted = CapsLockHookWanted() || g_trayHotkeyActive.load(std::memory_order_relaxed);
         if (wanted && !g_keyboardHook) {
             g_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, nullptr, 0);
             if (!g_keyboardHook) {
@@ -36082,6 +36268,370 @@ std::wstring Unescape(const std::string& value) {
 
 }  // namespace FileTrayStore
 
+// ── File Tray internal storage helpers ──────────────────────────────────────
+// Owned copies live only under <modstorage>\filetray\<sid>\Stored. Every
+// deletion goes through this prefix check, so a corrupted/edited tray entry or
+// an original path can never be deleted by the internal-storage cleanup.
+bool IsPathUnderStoredRoot(const std::wstring& path) {
+    std::wstring dir, file;
+    if (!FileTrayStore::ResolvePaths(&dir, &file)) return false;
+    const std::wstring root = dir + L"\\Stored\\";
+    wchar_t fullRoot[MAX_PATH * 2] = {};
+    wchar_t fullPath[MAX_PATH * 2] = {};
+    if (!GetFullPathNameW(root.c_str(), ARRAYSIZE(fullRoot), fullRoot, nullptr)) return false;
+    if (!GetFullPathNameW(path.c_str(), ARRAYSIZE(fullPath), fullPath, nullptr)) return false;
+    const std::wstring a = ToLowerCopy(fullRoot);
+    const std::wstring b = ToLowerCopy(fullPath);
+    return b.size() > a.size() && b.compare(0, a.size(), a) == 0;
+}
+
+void DeleteTrayStoredTree(const std::wstring& path) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            WIN32_FIND_DATAW fd = {};
+            HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &fd);
+            if (find != INVALID_HANDLE_VALUE) {
+                do {
+                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                    DeleteTrayStoredTree(path + L"\\" + fd.cFileName);
+                } while (FindNextFileW(find, &fd));
+                FindClose(find);
+            }
+        }
+        RemoveDirectoryW(path.c_str());
+    } else {
+        DeleteFileW(path.c_str());
+    }
+}
+
+void DeleteStoredTrayPaths(const std::vector<std::wstring>& paths) {
+    for (const std::wstring& path : paths) {
+        if (!path.empty() && IsPathUnderStoredRoot(path)) DeleteTrayStoredTree(path);
+    }
+}
+
+void CleanupAllStoredTrayFiles() {
+    if (g_trayCopyingCount.load(std::memory_order_relaxed) > 0) return;
+    std::wstring dir, file;
+    if (!FileTrayStore::ResolvePaths(&dir, &file)) return;
+    const std::wstring root = dir + L"\\Stored";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE find = FindFirstFileW((root + L"\\*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring child = root + L"\\" + fd.cFileName;
+        if (IsPathUnderStoredRoot(child)) DeleteTrayStoredTree(child);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
+void SetFileTrayStatus(std::wstring text, bool error, double seconds) {
+    {
+        std::lock_guard lock(g_trayStatusMutex);
+        g_trayStatusText = std::move(text);
+        g_trayStatusUntil = NowSeconds() + seconds;
+        g_trayStatusError = error;
+    }
+    g_layoutDirty = true;
+    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+}
+
+DWORD CALLBACK TrayCopyProgress(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER,
+                                DWORD, DWORD, HANDLE, HANDLE, LPVOID) {
+    if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return PROGRESS_CANCEL;
+    return PROGRESS_CONTINUE;
+}
+
+bool CopyTrayFileInterruptible(const std::wstring& src, const std::wstring& dst) {
+    if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return false;
+    return CopyFileExW(src.c_str(), dst.c_str(), TrayCopyProgress, nullptr, nullptr,
+                       COPY_FILE_FAIL_IF_EXISTS) != FALSE;
+}
+
+bool ComputeTrayTreeSize(const std::wstring& path, uint64_t* total) {
+    if (!total) return false;
+    WIN32_FILE_ATTRIBUTE_DATA rootAttr = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &rootAttr)) return false;
+    if ((rootAttr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        *total += (static_cast<uint64_t>(rootAttr.nFileSizeHigh) << 32) | rootAttr.nFileSizeLow;
+        return true;
+    }
+    std::vector<std::wstring> stack;
+    stack.push_back(path);
+    int entries = 0;
+    while (!stack.empty()) {
+        if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return false;
+        const std::wstring cur = std::move(stack.back());
+        stack.pop_back();
+        WIN32_FIND_DATAW fd = {};
+        HANDLE find = FindFirstFileW((cur + L"\\*").c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE) return false;
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if (++entries > 200000) { FindClose(find); return false; }
+            const std::wstring child = cur + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) stack.push_back(child);
+            } else {
+                *total += (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+                if (*total > (1ULL << 43)) { FindClose(find); return false; }
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    return true;
+}
+
+bool CopyTrayDirectoryRecursive(const std::wstring& src, const std::wstring& dst) {
+    std::vector<std::pair<std::wstring, std::wstring>> stack;
+    stack.emplace_back(src, dst);
+    while (!stack.empty()) {
+        if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return false;
+        auto [sdir, ddir] = std::move(stack.back());
+        stack.pop_back();
+        if (!CreateDirectoryW(ddir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+        WIN32_FIND_DATAW fd = {};
+        HANDLE find = FindFirstFileW((sdir + L"\\*").c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE) return false;
+        bool ok = true;
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            const std::wstring sp = sdir + L"\\" + fd.cFileName;
+            const std::wstring dp = ddir + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) stack.emplace_back(sp, dp);
+            } else if (!CopyTrayFileInterruptible(sp, dp)) {
+                ok = false;
+                break;
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::wstring TrayStoredLeafName(const std::wstring& source) {
+    std::wstring name = BaseNameFromPath(source);
+    if (name.empty()) name = L"file";
+    if (name.size() > 90) {
+        const std::wstring ext = TransferCore::ExtensionOf(name);
+        const size_t keep = ext.empty() ? 90 : (ext.size() + 1 < 90 ? 90 - ext.size() - 1 : 40);
+        name = name.substr(0, keep) + (ext.empty() ? L"" : L"." + ext);
+    }
+    for (wchar_t& ch : name) if (ch < 0x20) ch = L'_';
+    return name;
+}
+
+struct TrayCopyRequest {
+    std::wstring src;
+    std::wstring name;
+    std::wstring dest;
+};
+struct TrayCopyJob {
+    std::vector<TrayCopyRequest> items;
+};
+
+std::mutex g_trayCopyMutex;
+std::deque<TrayCopyJob> g_trayCopyQueue;
+HANDLE g_trayCopyEvent = nullptr;
+HANDLE g_trayCopyThread = nullptr;
+std::atomic<bool> g_trayCopyHadError{false};
+std::atomic<uint64_t> g_trayStorageSeq{0};
+
+bool ProcessTrayCopyRequest(const TrayCopyRequest& req) {
+    const DWORD attrs = GetFileAttributesW(req.src.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (isDir && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;  // never walk junctions/links
+    uint64_t needed = 0;
+    if (!ComputeTrayTreeSize(req.src, &needed)) return false;
+    const size_t slash = req.dest.find_last_of(L"\\");
+    const std::wstring parent = slash == std::wstring::npos ? std::wstring() : req.dest.substr(0, slash);
+    if (!parent.empty()) SHCreateDirectoryExW(nullptr, parent.c_str(), nullptr);
+    ULARGE_INTEGER avail = {}, total = {}, totalFree = {};
+    if (!GetDiskFreeSpaceExW(parent.c_str(), &avail, &total, &totalFree) || total.QuadPart == 0) return false;
+    const uint64_t reserve = 16ULL * 1024ULL * 1024ULL;
+    if (avail.QuadPart <= reserve || needed > static_cast<uint64_t>(avail.QuadPart) - reserve) return false;
+
+    bool ok = false;
+    if (isDir) {
+        ok = CopyTrayDirectoryRecursive(req.src, req.dest);
+    } else {
+        ok = CopyTrayFileInterruptible(req.src, req.dest);
+    }
+    if (!ok) {
+        if (IsPathUnderStoredRoot(req.dest)) DeleteTrayStoredTree(req.dest);
+        return false;
+    }
+
+    FileTrayItem item;
+    item.path = req.dest;
+    item.name = req.name;
+    item.sourcePath = req.src;
+    item.storedCopy = true;
+    item.isDirectory = isDir;
+    WIN32_FILE_ATTRIBUTE_DATA dstAttr = {};
+    if (GetFileAttributesExW(req.dest.c_str(), GetFileExInfoStandard, &dstAttr)) {
+        item.isDirectory = (dstAttr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        item.sizeBytes = (static_cast<uint64_t>(dstAttr.nFileSizeHigh) << 32) | dstAttr.nFileSizeLow;
+        item.missing = false;
+    } else {
+        item.missing = true;
+        return false;
+    }
+    SHFILEINFOW info = {};
+    if (SHGetFileInfoW(req.dest.c_str(), 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON) && info.hIcon) {
+        item.icon = IconToPixelsRef(info.hIcon, 32);
+        DestroyIcon(info.hIcon);
+    }
+
+    int maxItems = 10;
+    {
+        std::lock_guard lock(g_settingsMutex);
+        maxItems = std::max(1, g_settings.fileTrayMaxItems);
+    }
+    std::vector<std::wstring> evicted;
+    {
+        std::lock_guard lock(g_stateMutex);
+        auto& items = g_state.fileTrayItems;
+        // Replacing an older copy of the same original: remove the old owned copy too.
+        for (auto it = items.begin(); it != items.end();) {
+            if (it->storedCopy && _wcsicmp(it->sourcePath.c_str(), req.src.c_str()) == 0) {
+                if (it->storedCopy && !it->path.empty()) evicted.push_back(it->path);
+                it = items.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        items.push_back(std::move(item));
+        while (items.size() > static_cast<size_t>(maxItems)) {
+            if (items.front().storedCopy && !items.front().path.empty()) evicted.push_back(items.front().path);
+            items.erase(items.begin());
+        }
+        g_fileTrayScroll.store(0, std::memory_order_relaxed);
+    }
+    DeleteStoredTrayPaths(evicted);
+    SaveFileTray();
+    return true;
+}
+
+DWORD WINAPI TrayCopyThreadProc(void*) {
+    const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    while (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
+        HANDLE waits[2] = {g_stopEvent, g_trayCopyEvent};
+        const DWORD wait = g_trayCopyEvent ? WaitForMultipleObjects(2, waits, FALSE, INFINITE)
+                                           : WaitForSingleObject(g_stopEvent, INFINITE);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+        if (wait == WAIT_OBJECT_0 + 1) {
+            for (;;) {
+                TrayCopyJob job;
+                {
+                    std::lock_guard lock(g_trayCopyMutex);
+                    if (g_trayCopyQueue.empty()) break;
+                    job = std::move(g_trayCopyQueue.front());
+                    g_trayCopyQueue.pop_front();
+                }
+                for (const TrayCopyRequest& req : job.items) {
+                    if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) {
+                        if (IsPathUnderStoredRoot(req.dest)) DeleteTrayStoredTree(req.dest);
+                    } else {
+                        const bool ok = ProcessTrayCopyRequest(req);
+                        if (!ok) {
+                            g_trayCopyHadError.store(true, std::memory_order_relaxed);
+                            SetFileTrayStatus(L"Ошибка копирования", true, 4.0);
+                        }
+                    }
+                    const int left = g_trayCopyingCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                    if (left <= 0) {
+                        g_trayCopyingCount.store(0, std::memory_order_relaxed);
+                        if (!g_trayCopyHadError.load(std::memory_order_relaxed)) {
+                            SetFileTrayStatus(L"Файлы добавлены", false, 2.0);
+                        }
+                        g_trayCopyHadError.store(false, std::memory_order_relaxed);
+                        g_layoutDirty = true;
+                        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+                    }
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard lock(g_trayCopyMutex);
+        g_trayCopyQueue.clear();
+    }
+    g_trayCopyingCount.store(0, std::memory_order_relaxed);
+    if (SUCCEEDED(hrCom)) CoUninitialize();
+    return 0;
+}
+
+void QueueTrayStorageCopies(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    std::wstring dir, file;
+    if (!FileTrayStore::ResolvePaths(&dir, &file)) {
+        SetFileTrayStatus(L"Ошибка хранилища", true, 4.0);
+        return;
+    }
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    const std::wstring root = dir + L"\\Stored";
+    if (!CreateDirectoryW(root.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        SetFileTrayStatus(L"Ошибка хранилища", true, 4.0);
+        return;
+    }
+
+    TrayCopyJob job;
+    bool hadInvalid = false;
+    for (const std::wstring& path : paths) {
+        if (path.empty()) continue;
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) { hadInvalid = true; continue; }
+        // A previous internal copy of the same original is promoted instead of duplicated.
+        bool alreadyStored = false;
+        {
+            std::lock_guard lock(g_stateMutex);
+            auto& items = g_state.fileTrayItems;
+            auto it = std::find_if(items.begin(), items.end(), [&](const FileTrayItem& item) {
+                return item.storedCopy && !item.sourcePath.empty() &&
+                       _wcsicmp(item.sourcePath.c_str(), path.c_str()) == 0;
+            });
+            if (it != items.end() && GetFileAttributesW(it->path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                FileTrayItem kept = std::move(*it);
+                items.erase(it);
+                items.push_back(std::move(kept));
+                g_fileTrayScroll.store(0, std::memory_order_relaxed);
+                alreadyStored = true;
+            }
+        }
+        if (alreadyStored) continue;
+        TrayCopyRequest req;
+        req.src = path;
+        req.name = BaseNameFromPath(path);
+        if (req.name.empty()) req.name = path;
+        wchar_t unique[64] = {};
+        swprintf_s(unique, L"%llu_%llu_", static_cast<unsigned long long>(GetTickCount64()),
+                   static_cast<unsigned long long>(++g_trayStorageSeq));
+        req.dest = root + L"\\" + unique + TrayStoredLeafName(path);
+        job.items.push_back(std::move(req));
+    }
+
+    if (!job.items.empty()) {
+        const int n = static_cast<int>(job.items.size());
+        if (g_trayCopyingCount.load(std::memory_order_relaxed) == 0) g_trayCopyHadError.store(hadInvalid);
+        else if (hadInvalid) g_trayCopyHadError.store(true);
+        g_trayCopyingCount.fetch_add(n, std::memory_order_acq_rel);
+        {
+            std::lock_guard lock(g_trayCopyMutex);
+            g_trayCopyQueue.push_back(std::move(job));
+        }
+        if (g_trayCopyEvent) SetEvent(g_trayCopyEvent);
+        g_layoutDirty = true;
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+    }
+    if (hadInvalid) SetFileTrayStatus(L"Ошибка добавления", true, 4.0);
+}
+
 // Writes the current tray to disk. Safe to call from any thread, and never call
 // it while holding g_stateMutex. With persistence off, or an empty tray, the
 // saved file is removed instead.
@@ -36094,15 +36644,18 @@ void SaveFileTray() {
 
     struct Row {
         bool isText;
+        bool stored;
         std::wstring name;
         std::wstring value;
+        std::wstring sourcePath;
     };
     std::vector<Row> rows;
     {
         std::lock_guard lock(g_stateMutex);
         rows.reserve(g_state.fileTrayItems.size());
         for (const FileTrayItem& item : g_state.fileTrayItems) {
-            rows.push_back(Row{item.isText, item.name, item.isText ? item.text : item.path});
+            rows.push_back(Row{item.isText, item.storedCopy, item.name,
+                               item.isText ? item.text : item.path, item.sourcePath});
         }
     }
 
@@ -36132,6 +36685,7 @@ void SaveFileTray() {
 
     if (!persist || rows.empty()) {
         DeleteFileW(file.c_str());
+        if (rows.empty()) CleanupAllStoredTrayFiles();
         return;
     }
 
@@ -36143,7 +36697,18 @@ void SaveFileTray() {
             data += "T\t" + FileTrayStore::Escape(row.name) + "\t" +
                     FileTrayStore::Escape(row.value) + "\n";
         } else {
-            data += "F\t" + FileTrayStore::Escape(row.value) + "\n";
+            // Old readers understand the first field; new fields add the display
+            // name, the owned-copy flag and the original path for internal copies.
+            data += "F\t" + FileTrayStore::Escape(row.value);
+            if (row.stored) {
+                const std::wstring displayName = row.name.empty() ? BaseNameFromPath(row.value) : row.name;
+                data += "\t" + FileTrayStore::Escape(displayName) + "\t1\t" +
+                        FileTrayStore::Escape(row.sourcePath);
+            } else if (!row.name.empty() &&
+                       _wcsicmp(row.name.c_str(), BaseNameFromPath(row.value).c_str()) != 0) {
+                data += "\t" + FileTrayStore::Escape(row.name);
+            }
+            data += "\n";
         }
     }
 
@@ -36154,8 +36719,7 @@ void SaveFileTray() {
 
 // Reads the saved tray back. Runs once on the render thread at startup (it needs
 // COM for the shell icons). Files that have since moved or been deleted are kept,
-// since you asked for items to stay until you remove them; they just show a
-// generic icon.
+// since the user asked for items to stay until removed; they show as unavailable.
 void LoadFileTray() {
     bool persist = true;
     int maxItems = 10;
@@ -36200,6 +36764,18 @@ void LoadFileTray() {
         return;
     }
 
+    auto splitTabs = [](const std::string& raw) {
+        std::vector<std::string> parts;
+        size_t start = 0;
+        while (start <= raw.size()) {
+            const size_t tab = raw.find('\t', start);
+            parts.push_back(raw.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+            if (tab == std::string::npos) break;
+            start = tab + 1;
+        }
+        return parts;
+    };
+
     std::vector<FileTrayItem> loaded;
     size_t pos = sizeof(kHeader) - 1;
     while (pos < data.size()) {
@@ -36214,18 +36790,24 @@ void LoadFileTray() {
 
         FileTrayItem item;
         if (line[0] == 'T') {
-            const std::string rest = line.substr(2);
-            const size_t tab = rest.find('\t');
-            if (tab == std::string::npos) continue;
+            const std::vector<std::string> parts = splitTabs(line.substr(2));
+            if (parts.size() < 2) continue;
             item.isText = true;
-            item.name = FileTrayStore::Unescape(rest.substr(0, tab));
-            item.text = FileTrayStore::Unescape(rest.substr(tab + 1));
+            item.name = FileTrayStore::Unescape(parts[0]);
+            item.text = FileTrayStore::Unescape(parts[1]);
             if (item.text.empty()) continue;
             if (item.name.empty()) item.name = L"Text";
         } else if (line[0] == 'F') {
-            item.path = FileTrayStore::Unescape(line.substr(2));
+            const std::vector<std::string> parts = splitTabs(line.substr(2));
+            if (parts.empty()) continue;
+            item.path = FileTrayStore::Unescape(parts[0]);
             if (item.path.empty()) continue;
-            item.name = BaseNameFromPath(item.path);
+            if (parts.size() >= 2 && !parts[1].empty()) item.name = FileTrayStore::Unescape(parts[1]);
+            if (parts.size() >= 3 && parts[2] == "1") {
+                item.storedCopy = true;
+                if (parts.size() >= 4) item.sourcePath = FileTrayStore::Unescape(parts[3]);
+            }
+            if (item.name.empty()) item.name = BaseNameFromPath(item.path);
             if (item.name.empty()) item.name = item.path;
 
             WIN32_FILE_ATTRIBUTE_DATA attr = {};
@@ -36235,6 +36817,8 @@ void LoadFileTray() {
                 item.isDirectory = (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 item.sizeBytes =
                     (static_cast<uint64_t>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+            } else {
+                item.missing = true;
             }
 
             // A missing file gets its type icon from the extension alone, which
@@ -36258,15 +36842,20 @@ void LoadFileTray() {
         return;
     }
 
-    std::lock_guard lock(g_stateMutex);
-    auto& items = g_state.fileTrayItems;
-    // Saved items are older than anything dropped since startup, so they go in front.
-    items.insert(items.begin(), std::make_move_iterator(loaded.begin()),
-                 std::make_move_iterator(loaded.end()));
-    while (items.size() > static_cast<size_t>(maxItems)) {
-        items.erase(items.begin());
+    std::vector<std::wstring> evicted;
+    {
+        std::lock_guard lock(g_stateMutex);
+        auto& items = g_state.fileTrayItems;
+        // Saved items are older than anything dropped since startup, so they go in front.
+        items.insert(items.begin(), std::make_move_iterator(loaded.begin()),
+                     std::make_move_iterator(loaded.end()));
+        while (items.size() > static_cast<size_t>(maxItems)) {
+            if (items.front().storedCopy && !items.front().path.empty()) evicted.push_back(items.front().path);
+            items.erase(items.begin());
+        }
+        Wh_Log(L"File Tray: restored %zu item(s).", items.size());
     }
-    Wh_Log(L"File Tray: restored %zu item(s).", items.size());
+    DeleteStoredTrayPaths(evicted);
 }
 
 bool TrayModuleEnabled() {
@@ -36292,13 +36881,19 @@ void AddPathsToFileTrayCore(const std::vector<std::wstring>& paths) {
         }
 
         WIN32_FILE_ATTRIBUTE_DATA attr = {};
-        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr)) {
+        const bool exists = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr) != 0;
+        if (exists) {
             item.isDirectory = (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             item.sizeBytes = (static_cast<uint64_t>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+        } else {
+            item.missing = true;
         }
 
         SHFILEINFOW info = {};
-        if (SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON) && info.hIcon) {
+        UINT flags = SHGFI_ICON | SHGFI_LARGEICON;
+        if (!exists) flags |= SHGFI_USEFILEATTRIBUTES;
+        if (SHGetFileInfoW(path.c_str(), exists ? 0 : FILE_ATTRIBUTE_NORMAL, &info, sizeof(info), flags) &&
+            info.hIcon) {
             item.icon = IconToPixelsRef(info.hIcon, 32);
             DestroyIcon(info.hIcon);
         }
@@ -36311,40 +36906,73 @@ void AddPathsToFileTrayCore(const std::vector<std::wstring>& paths) {
 
     g_fileTrayScroll.store(0, std::memory_order_relaxed);  // show the newest file
 
-    std::lock_guard lock(g_stateMutex);
-    for (auto& item : added) {
-        // Re-dropping a file promotes the existing entry instead of duplicating it.
-        auto existing = std::find_if(g_state.fileTrayItems.begin(), g_state.fileTrayItems.end(),
-                                     [&](const FileTrayItem& other) {
-                                         return _wcsicmp(other.path.c_str(), item.path.c_str()) == 0;
-                                     });
-        if (existing != g_state.fileTrayItems.end()) {
-            g_state.fileTrayItems.erase(existing);
+    std::vector<std::wstring> evicted;
+    {
+        std::lock_guard lock(g_stateMutex);
+        auto& items = g_state.fileTrayItems;
+        for (auto& item : added) {
+            // Re-dropping a file promotes the existing entry instead of duplicating it.
+            auto existing = std::find_if(items.begin(), items.end(), [&](const FileTrayItem& other) {
+                if (_wcsicmp(other.path.c_str(), item.path.c_str()) == 0) return true;
+                return other.storedCopy && !other.sourcePath.empty() &&
+                       _wcsicmp(other.sourcePath.c_str(), item.path.c_str()) == 0;
+            });
+            if (existing != items.end()) {
+                if (existing->storedCopy) {
+                    // An owned internal copy of this original already exists: keep
+                    // that copy (and its storage path), only promote it.
+                    FileTrayItem kept = std::move(*existing);
+                    items.erase(existing);
+                    items.push_back(std::move(kept));
+                    continue;
+                }
+                items.erase(existing);
+            }
+            items.push_back(std::move(item));
         }
-        g_state.fileTrayItems.push_back(std::move(item));
+        while (items.size() > static_cast<size_t>(maxItems)) {
+            if (items.front().storedCopy && !items.front().path.empty()) evicted.push_back(items.front().path);
+            items.erase(items.begin());
+        }
     }
-    while (g_state.fileTrayItems.size() > static_cast<size_t>(maxItems)) {
-        g_state.fileTrayItems.erase(g_state.fileTrayItems.begin());
-    }
+    DeleteStoredTrayPaths(evicted);
 }
 
-// Adds files and persists the result. Callers use this; the Core version above
-// only changes the in-memory list.
+// Adds files/links and persists the result. In internal-storage mode the actual
+// copying happens on the File Tray copy worker, never on the UI/render thread.
 void AddPathsToFileTray(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    bool internal = false;
+    {
+        std::lock_guard lock(g_settingsMutex);
+        internal = g_settings.fileTrayInternalStorage;
+    }
+    if (internal) {
+        QueueTrayStorageCopies(paths);
+        return;
+    }
     AddPathsToFileTrayCore(paths);
+    SetFileTrayStatus(L"Файлы добавлены", false, 1.6);
     SaveFileTray();
 }
 
 void RemoveFileTrayItemByPath(const std::wstring& path) {
+    std::vector<std::wstring> stored;
     {
         std::lock_guard lock(g_stateMutex);
         auto& items = g_state.fileTrayItems;
-        items.erase(std::remove_if(items.begin(), items.end(),
-                                   [&](const FileTrayItem& item) {
-                                       return _wcsicmp(item.path.c_str(), path.c_str()) == 0;
-                                   }),
-                    items.end());
+        for (auto it = items.begin(); it != items.end();) {
+            const bool same = _wcsicmp(it->path.c_str(), path.c_str()) == 0 ||
+                              (!it->sourcePath.empty() && _wcsicmp(it->sourcePath.c_str(), path.c_str()) == 0);
+            if (!same) {
+                ++it;
+                continue;
+            }
+            if (it->storedCopy && !it->path.empty()) stored.push_back(it->path);
+            it = items.erase(it);
+        }
     }
+    DeleteStoredTrayPaths(stored);
     SaveFileTray();
 }
 
@@ -36464,27 +37092,51 @@ void CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
     CloseClipboard();
 }
 
+bool ReadClipboardFilePaths(HWND hwnd, std::vector<std::wstring>* out) {
+    if (!out) return false;
+    out->clear();
+    if (!OpenClipboardRetry(hwnd)) return false;
+    HANDLE data = GetClipboardData(CF_HDROP);
+    if (data) {
+        HDROP drop = reinterpret_cast<HDROP>(data);
+        const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count && i < 200; ++i) {
+            const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+            if (len == 0 || len > 32767) continue;
+            std::wstring path(len + 1, L'\0');
+            path.resize(DragQueryFileW(drop, i, path.data(), len + 1));
+            if (!path.empty()) out->push_back(std::move(path));
+        }
+    }
+    CloseClipboard();
+    return !out->empty();
+}
+
+void FinishFileTrayAddUi() {
+    const int tab = FileTrayTabIndex(GetSettingsCopy());
+    if (tab >= 0) {
+        g_idleTab = tab;
+    }
+    g_clickExpanded = true;
+    g_layoutDirty = true;
+    TriggerNudge();
+}
+
+// Ctrl+V path: only file lists (CF_HDROP) are accepted, so an ordinary text or
+// image clipboard is left for the foreground app.
+bool PasteClipboardFilesIntoFileTray(HWND hwnd) {
+    std::vector<std::wstring> paths;
+    if (!ReadClipboardFilePaths(hwnd, &paths)) return false;
+    AddPathsToFileTray(paths);
+    FinishFileTrayAddUi();
+    return true;
+}
+
 // Pastes whatever is on the clipboard into the tray: copied files first
-// (as references), otherwise copied text.
+// (as references), otherwise copied text or a copied picture.
 void PasteIntoFileTray(HWND hwnd) {
     std::vector<std::wstring> paths;
-    if (OpenClipboard(hwnd)) {
-        HANDLE data = GetClipboardData(CF_HDROP);
-        if (data) {
-            HDROP drop = reinterpret_cast<HDROP>(data);
-            const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-            for (UINT i = 0; i < count; ++i) {
-                const UINT len = DragQueryFileW(drop, i, nullptr, 0);
-                if (len == 0) {
-                    continue;
-                }
-                std::wstring path(len, L'\0');
-                DragQueryFileW(drop, i, path.data(), len + 1);
-                paths.push_back(std::move(path));
-            }
-        }
-        CloseClipboard();
-    }
+    ReadClipboardFilePaths(hwnd, &paths);
 
     std::wstring text;
     if (paths.empty()) text = ReadClipboardText(hwnd);
@@ -36499,18 +37151,119 @@ void PasteIntoFileTray(HWND hwnd) {
     }
     if (!paths.empty()) {
         AddPathsToFileTray(paths);
-    } else {
+    } else if (text.find_first_not_of(L" \t\r\n") != std::wstring::npos) {
         AddTextToFileTray(text);
+        SetFileTrayStatus(L"Текст добавлен", false, 1.6);
         SaveFileTray();
+    } else {
+        SetFileTrayStatus(L"В буфере нет файлов", true, 2.5);
+        return;
+    }
+    FinishFileTrayAddUi();
+}
+
+// "Добавить файлы" header button: native multi-select file picker. Folders are
+// supported by dragging them onto the tray (Explorer keeps their paths).
+void PickFilesIntoFileTray(HWND hwnd) {
+    ComPtr<IFileOpenDialog> dialog;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+    if (FAILED(hr) || !dialog) {
+        SetFileTrayStatus(L"Не удалось открыть выбор файлов", true, 4.0);
+        return;
+    }
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+        dialog->SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
+                           FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM);
+    }
+    dialog->SetTitle(L"Добавить файлы в File Tray");
+    hr = dialog->Show(hwnd);
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+    if (FAILED(hr)) {
+        SetFileTrayStatus(L"Не удалось открыть выбор файлов", true, 4.0);
+        return;
+    }
+    ComPtr<IShellItemArray> results;
+    if (FAILED(dialog->GetResults(&results)) || !results) return;
+    DWORD count = 0;
+    results->GetCount(&count);
+    std::vector<std::wstring> paths;
+    for (DWORD i = 0; i < count && i < 200; ++i) {
+        ComPtr<IShellItem> item;
+        if (FAILED(results->GetItemAt(i, &item)) || !item) continue;
+        PWSTR path = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+            paths.emplace_back(path);
+            CoTaskMemFree(path);
+        }
+    }
+    if (paths.empty()) return;
+    AddPathsToFileTray(paths);
+    FinishFileTrayAddUi();
+}
+
+// Copies the picked files (or the file under the cursor when none is picked) to
+// the system clipboard as CF_HDROP, so Explorer or any drop-aware app can paste
+// them with Ctrl+V. Originals are never moved or modified.
+void CopyFileTraySelectionToClipboard(HWND hwnd) {
+    std::vector<std::wstring> paths;
+    std::wstring textToCopy;
+    {
+        std::lock_guard lock(g_stateMutex);
+        auto& items = g_state.fileTrayItems;
+        for (const FileTrayItem& item : items) {
+            if (!item.selected) continue;
+            if (item.isText) {
+                if (textToCopy.empty()) textToCopy = item.text;
+            } else if (!item.path.empty()) {
+                paths.push_back(item.path);
+            }
+        }
+        if (paths.empty() && textToCopy.empty()) {
+            const int hoverRow = g_hoveredFileTrayRow.load(std::memory_order_relaxed);
+            const int count = static_cast<int>(items.size());
+            if (hoverRow >= 0 && count > 0 &&
+                hoverRow < FileTrayLayout::VisibleRowCapacity(MediaLayout::kExpandedHeight)) {
+                const size_t idx = static_cast<size_t>(count - 1 - (hoverRow + FileTrayScrollOffset(count)));
+                if (idx < items.size()) {
+                    if (items[idx].isText) textToCopy = items[idx].text;
+                    else if (!items[idx].path.empty()) paths.push_back(items[idx].path);
+                }
+            }
+        }
+    }
+    if (paths.empty() && textToCopy.empty()) {
+        SetFileTrayStatus(L"Выберите файл (Ctrl+клик)", true, 2.2);
+        return;
+    }
+    if (paths.empty()) {
+        CopyTextToClipboard(hwnd, textToCopy);
+        SetFileTrayStatus(L"Текст скопирован", false, 1.8);
+        return;
     }
 
-    const int tab = FileTrayTabIndex(GetSettingsCopy());
-    if (tab >= 0) {
-        g_idleTab = tab;
+    const std::vector<uint8_t> blob = ClipCore::DropFilesBlob(paths);
+    bool ok = false;
+    if (!blob.empty() && OpenClipboardRetry(hwnd) && EmptyClipboard()) {
+        if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, blob.size())) {
+            if (void* dst = GlobalLock(mem)) {
+                memcpy(dst, blob.data(), blob.size());
+                GlobalUnlock(mem);
+                ok = SetClipboardData(CF_HDROP, mem) != nullptr;
+            }
+            if (!ok) GlobalFree(mem);
+        }
+        CloseClipboard();
     }
-    g_clickExpanded = true;
-    g_layoutDirty = true;
-    TriggerNudge();
+    if (!ok) {
+        SetFileTrayStatus(L"Не удалось скопировать", true, 3.0);
+        return;
+    }
+    // Our own copy must not appear as a new Clipboard History entry.
+    g_ownClipboardSeq.store(GetClipboardSequenceNumber(), std::memory_order_relaxed);
+    wchar_t msg[96] = {};
+    swprintf_s(msg, L"Скопировано файлов: %zu", paths.size());
+    SetFileTrayStatus(msg, false, 2.0);
 }
 
 DWORD PickTrayDropEffect(DWORD allowed) {
@@ -37855,6 +38608,50 @@ void StartClipboardFilesDrag(const std::vector<std::wstring>& paths, uint64_t it
     if (effect != DROPEFFECT_NONE) ClipPruneMissingPaths(itemId);
 }
 
+// Multi-file drag out of the File Tray: one file keeps Explorer's own drag
+// image; lists use the same CF_HDROP data object as Clipboard History. The
+// operation is COPY/LINK only, so dragging never moves or deletes originals.
+void StartFileTrayDragPaths(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    ComPtr<IDataObject> dataObject;
+    if (paths.size() == 1) {
+        if (!CreateFileDataObject(paths[0], dataObject.GetAddressOf())) {
+            dataObject.Attach(new ClipFilesDataObject(paths));
+        }
+    } else {
+        dataObject.Attach(new ClipFilesDataObject(paths));
+    }
+    if (!dataObject) return;
+
+    ComPtr<IDropSource> source;
+    source.Attach(new TrayDropSource());
+    constexpr DWORD kOkEffects = DROPEFFECT_COPY | DROPEFFECT_LINK;
+    DWORD effect = DROPEFFECT_NONE;
+    using SHDoDragDrop_t = HRESULT(WINAPI*)(HWND, IDataObject*, IDropSource*, DWORD, DWORD*);
+    static const auto pSHDoDragDrop = reinterpret_cast<SHDoDragDrop_t>(
+        GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHDoDragDrop"));
+    g_trayInternalDrag = true;
+    HRESULT dragHr = E_FAIL;
+    if (pSHDoDragDrop) {
+        dragHr = pSHDoDragDrop(nullptr, dataObject.Get(), source.Get(), kOkEffects, &effect);
+    }
+    if (FAILED(dragHr)) {
+        effect = DROPEFFECT_NONE;
+        DoDragDrop(dataObject.Get(), source.Get(), kOkEffects, &effect);
+    }
+    g_trayInternalDrag = false;
+    g_hoveredFileTrayRow = -1;
+    g_hoveredFileTrayAction = -1;
+    g_layoutDirty = true;
+    if (effect != DROPEFFECT_NONE) {
+        for (const std::wstring& path : paths) {
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                RemoveFileTrayItemByPath(path);
+            }
+        }
+    }
+}
+
 void PruneYesterday() {
     using namespace ClipHistory;
     const auto today = StartOfToday();
@@ -37898,6 +38695,111 @@ void DashboardWorker(HWND hwnd) {
     if (SUCCEEDED(hr)) CoUninitialize();
 }
 
+// File Tray tooltip: a tiny owned no-activate popup. A native tooltip control
+// refuses tools on the layered overlay in this standalone process, so the full
+// file name is painted here with the same dark rounded look as the island.
+HWND g_trayTooltip = nullptr;
+std::wstring g_trayTooltipText;
+int g_trayTooltipRow = -1;
+HFONT g_trayTipFont = nullptr;
+
+LRESULT CALLBACK TrayTipWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            HBRUSH bg = CreateSolidBrush(RGB(24, 27, 34));
+            if (bg) {
+                FillRect(hdc, &rc, bg);
+                DeleteObject(bg);
+            }
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(78, 86, 104));
+            HPEN oldPen = pen ? static_cast<HPEN>(SelectObject(hdc, pen)) : nullptr;
+            HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(hdc, GetStockObject(NULL_BRUSH)));
+            Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+            if (oldBrush) SelectObject(hdc, oldBrush);
+            if (oldPen) SelectObject(hdc, oldPen);
+            if (pen) DeleteObject(pen);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(243, 245, 250));
+            HFONT oldFont = g_trayTipFont ? static_cast<HFONT>(SelectObject(hdc, g_trayTipFont)) : nullptr;
+            RECT tr = {10, 6, std::max<LONG>(10, rc.right - 10), std::max<LONG>(6, rc.bottom - 6)};
+            DrawTextW(hdc, g_trayTooltipText.c_str(), static_cast<int>(g_trayTooltipText.size()), &tr,
+                      DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK);
+            if (oldFont) SelectObject(hdc, oldFont);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_DESTROY:
+            if (g_trayTipFont) {
+                DeleteObject(g_trayTipFont);
+                g_trayTipFont = nullptr;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void EnsureFileTrayTooltip(HWND owner) {
+    if (g_trayTooltip || !owner) return;
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = TrayTipWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"DeskPulse.TrayTip";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    g_trayTooltip = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        L"DeskPulse.TrayTip", L"", WS_POPUP, 0, 0, 10, 10,
+        owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_trayTooltip) return;
+    const int dpi = GetDpiForWindow(owner);
+    g_trayTipFont = CreateFontW(-MulDiv(12, dpi > 0 ? dpi : 96, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+void ShowFileTrayTooltip(HWND owner, const std::wstring& text, int screenX, int screenY) {
+    if (!g_trayTooltip || text.empty()) return;
+    g_trayTooltipText = text;
+    HDC hdc = GetDC(g_trayTooltip);
+    int w = 40, h = 26;
+    if (hdc) {
+        HFONT old = g_trayTipFont ? static_cast<HFONT>(SelectObject(hdc, g_trayTipFont)) : nullptr;
+        RECT calc = {0, 0, 880, 0};
+        DrawTextW(hdc, g_trayTooltipText.c_str(), static_cast<int>(g_trayTooltipText.size()), &calc,
+                  DT_CALCRECT | DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK);
+        if (old) SelectObject(hdc, old);
+        ReleaseDC(g_trayTooltip, hdc);
+        w = std::clamp<LONG>(calc.right + 20, 48, 900);
+        h = std::max<LONG>(26, calc.bottom + 12);
+    }
+    const int workRight = GetSystemMetrics(SM_CXVIRTUALSCREEN) + GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int workBottom = GetSystemMetrics(SM_CYVIRTUALSCREEN) + GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int x = screenX + 14;
+    int y = screenY + 18;
+    if (x + w > workRight) x = std::max(GetSystemMetrics(SM_XVIRTUALSCREEN), screenX - w - 10);
+    if (y + h > workBottom) y = std::max(GetSystemMetrics(SM_YVIRTUALSCREEN), screenY - h - 10);
+    SetWindowPos(g_trayTooltip, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_trayTooltip, nullptr, FALSE);
+    UpdateWindow(g_trayTooltip);
+}
+
+void HideFileTrayTooltip(HWND) {
+    if (g_trayTooltip) ShowWindow(g_trayTooltip, SW_HIDE);
+}
+
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     const auto eventSettings = CurrentSettings();
     const Settings& settings = *eventSettings;
@@ -37905,7 +38807,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     static ULONGLONG s_touchStartTime = 0;
     static bool s_trayPressActive = false;   // left button went down on a File Tray row
     static POINT s_trayPressPt = {0, 0};
-    static std::wstring s_trayPressPath;
+    static std::vector<std::wstring> s_trayPressPaths;
     static bool s_clipPressActive = false;   // left button went down on a Clipboard files row
     static POINT s_clipPressPt = {0, 0};
     static uint64_t s_clipPressId = 0;
@@ -37956,6 +38858,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_CREATE:
             AddClipboardFormatListener(hwnd);
+            EnsureFileTrayTooltip(hwnd);
             if (g_shellHookMessage == 0) g_shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
             if (g_taskbarCreatedMessage == 0) g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
             RegisterShellHookWindow(hwnd);
@@ -37976,6 +38879,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_DESTROY:
+            HideFileTrayTooltip(hwnd);
+            if (g_trayTooltip) {
+                DestroyWindow(g_trayTooltip);
+                g_trayTooltip = nullptr;
+            }
             RevokeDragDrop(hwnd);
             if (g_oleInitialized) {
                 OleUninitialize();
@@ -38006,6 +38914,18 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ApplyBackdropMaterial(hwnd);
             return 0;
 
+
+        case WM_APP_TRAY_COPY:
+            if (settings.fileTrayModule && NormalizedTabIndex(settings) == FileTrayTabIndex(settings)) {
+                CopyFileTraySelectionToClipboard(hwnd);
+            }
+            return 0;
+
+        case WM_APP_TRAY_PASTE:
+            if (settings.fileTrayModule && NormalizedTabIndex(settings) == FileTrayTabIndex(settings)) {
+                PasteClipboardFilesIntoFileTray(hwnd);
+            }
+            return 0;
 
         case WM_APP_CAPSLOCK: {
             if (!settings.capsLock) return 0;
@@ -38116,6 +39036,17 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_KEYDOWN:
             if (HandleLookupKeyDown(hwnd, wParam)) return 0;
+            if (settings.fileTrayModule && NormalizedTabIndex(settings) == FileTrayTabIndex(settings)) {
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ctrl && wParam == 'C') {
+                    CopyFileTraySelectionToClipboard(hwnd);
+                    return 0;
+                }
+                if (ctrl && wParam == 'V' && IsClipboardFormatAvailable(CF_HDROP)) {
+                    PasteClipboardFilesIntoFileTray(hwnd);
+                    return 0;
+                }
+            }
             break;
 
         case WM_CHAR:
@@ -38224,21 +39155,40 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
 
                 // File Tray: remember a press on a row so moving the mouse picks it up
-                // for dragging, while a plain click still opens it.
+                // for dragging, while a plain click still opens it. If rows are picked
+                // (Ctrl+click), all picked files are dragged together.
                 s_trayPressActive = false;
+                s_trayPressPaths.clear();
                 if (settings.fileTrayModule &&
                     NormalizedTabIndex(settings) == FileTrayTabIndex(settings)) {
                     const MediaContentPoint tcp = MediaContentFromClient(xPos, yPos);
                     std::lock_guard lock(g_stateMutex);
-                    const int count = static_cast<int>(g_state.fileTrayItems.size());
+                    auto& items = g_state.fileTrayItems;
+                    const int count = static_cast<int>(items.size());
                     const int row = FileTrayRowAtContentPoint(tcp, count);
                     if (row >= 0 && !FileTrayRemoveHitTest(tcp, row)) {
-                        s_trayPressActive = true;
-                        s_trayPressPt.x = xPos;
-                        s_trayPressPt.y = yPos;
-                        s_trayPressPath =
-                            g_state.fileTrayItems[static_cast<size_t>(
-                                count - 1 - (row + FileTrayScrollOffset(count)))].path;
+                        const size_t index = static_cast<size_t>(
+                            count - 1 - (row + FileTrayScrollOffset(count)));
+                        if (index < items.size()) {
+                            const bool anyPicked = std::any_of(items.begin(), items.end(),
+                                                               [](const FileTrayItem& i) { return i.selected; });
+                            if (anyPicked) {
+                                for (const FileTrayItem& item : items) {
+                                    if (item.selected && !item.isText && !item.path.empty() && !item.missing) {
+                                        s_trayPressPaths.push_back(item.path);
+                                    }
+                                }
+                            }
+                            if (s_trayPressPaths.empty() && !items[index].isText &&
+                                !items[index].path.empty() && !items[index].missing) {
+                                s_trayPressPaths.push_back(items[index].path);
+                            }
+                            if (!s_trayPressPaths.empty()) {
+                                s_trayPressActive = true;
+                                s_trayPressPt.x = xPos;
+                                s_trayPressPt.y = yPos;
+                            }
+                        }
                     }
                 }
 
@@ -38466,10 +39416,37 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     hoveredAction = -2;
                 } else if (FileTrayPasteHitTest(trayPt)) {
                     hoveredAction = -3;
+                } else if (FileTrayAddHitTest(trayPt)) {
+                    hoveredAction = -6;
                 } else if (pagerHit >= 0) {
                     hoveredAction = pagerHit == 0 ? -4 : -5;
                 } else if (hoveredRow >= 0 && FileTrayRemoveHitTest(trayPt, hoveredRow)) {
                     hoveredAction = hoveredRow;
+                }
+                if (!s_trayPressActive && hoveredRow >= 0 && hoveredAction == -1 && trayCount > 0) {
+                    std::wstring tip;
+                    {
+                        std::lock_guard lock(g_stateMutex);
+                        const int count = static_cast<int>(g_state.fileTrayItems.size());
+                        if (hoveredRow < FileTrayLayout::VisibleRowCapacity(MediaLayout::kExpandedHeight)) {
+                            const size_t idx = static_cast<size_t>(
+                                count - 1 - (hoveredRow + FileTrayScrollOffset(count)));
+                            if (idx < g_state.fileTrayItems.size()) tip = g_state.fileTrayItems[idx].name;
+                        }
+                    }
+                    if (!tip.empty() && (hoveredRow != g_trayTooltipRow || tip != g_trayTooltipText)) {
+                        POINT sp = {xPos, yPos};
+                        ClientToScreen(hwnd, &sp);
+                        ShowFileTrayTooltip(hwnd, tip, sp.x, sp.y);
+                        g_trayTooltipRow = hoveredRow;
+                    } else if (!tip.empty() && hoveredRow == g_trayTooltipRow) {
+                        POINT sp = {xPos, yPos};
+                        ClientToScreen(hwnd, &sp);
+                        SendMessageW(g_trayTooltip, TTM_TRACKPOSITION, 0, MAKELPARAM(sp.x + 14, sp.y + 18));
+                    }
+                } else if (g_trayTooltipRow != -1) {
+                    HideFileTrayTooltip(hwnd);
+                    g_trayTooltipRow = -1;
                 }
             }
             bool trayHoverChanged = false;
@@ -38511,8 +39488,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 } else if (abs(xPos - s_trayPressPt.x) >= GetSystemMetrics(SM_CXDRAG) ||
                            abs(yPos - s_trayPressPt.y) >= GetSystemMetrics(SM_CYDRAG)) {
                     s_trayPressActive = false;
-                    const std::wstring dragPath = s_trayPressPath;
-                    StartFileTrayDrag(dragPath);
+                    const std::vector<std::wstring> dragPaths = s_trayPressPaths;
+                    s_trayPressPaths.clear();
+                    StartFileTrayDragPaths(dragPaths);
                     return 0;
                 }
             }
@@ -38549,6 +39527,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_layoutDirty = true;
             }
             s_trayPressActive = false;
+            s_trayPressPaths.clear();
+            HideFileTrayTooltip(hwnd);
+            g_trayTooltipRow = -1;
             s_clipPressActive = false;
             s_clipPressPaths.clear();
             if (g_hoveredFileTrayRow.exchange(-1) != -1) {
@@ -38828,11 +39809,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
 
                 // File Tray: the bin clears the shelf (or removes the picked items), the cut button removes
-                // one file, Ctrl+click picks a row, and a plain
-                // click on a row opens it with its default app. (Dragging a row out is started from WM_MOUSEMOVE.)
+                // one file, Ctrl+click picks a row, and a plain click opens a file.
+                // (Dragging a row out is started from WM_MOUSEMOVE.)
                 if (settings.fileTrayModule && currentTab == FileTrayTabIndex(settings)) {
                     const bool wasPressed = s_trayPressActive;
                     s_trayPressActive = false;
+                    s_trayPressPaths.clear();
 
                     {
                         int pagerCount = 0;
@@ -38849,6 +39831,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         }
                     }
 
+                    if (FileTrayAddHitTest(cp)) {
+                        PickFilesIntoFileTray(hwnd);
+                        g_layoutDirty = true;
+                        return 0;
+                    }
                     if (FileTrayPasteHitTest(cp)) {
                         PasteIntoFileTray(hwnd);
                         g_layoutDirty = true;
@@ -38857,8 +39844,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
                     std::wstring toOpen;
                     std::wstring toCopy;
+                    std::wstring missingName;
                     bool changed = false;
                     bool picking = false;
+                    std::vector<std::wstring> storedToDelete;
                     {
                         std::lock_guard lock(g_stateMutex);
                         auto& items = g_state.fileTrayItems;
@@ -38866,9 +39855,17 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         const bool anyPicked = std::any_of(items.begin(), items.end(), [](const FileTrayItem& i) { return i.selected; });
                         if (count > 0 && FileTrayClearHitTest(cp)) {
                             if (anyPicked) {
+                                for (const FileTrayItem& i : items) {
+                                    if (i.selected) {
+                                        if (i.storedCopy && !i.path.empty()) storedToDelete.push_back(i.path);
+                                    }
+                                }
                                 items.erase(std::remove_if(items.begin(), items.end(), [](const FileTrayItem& i) { return i.selected; }),
                                             items.end());
                             } else {
+                                for (const FileTrayItem& i : items) {
+                                    if (i.storedCopy && !i.path.empty()) storedToDelete.push_back(i.path);
+                                }
                                 items.clear();
                             }
                             changed = true;
@@ -38879,6 +39876,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 const size_t index = static_cast<size_t>(
                                     count - 1 - (row + FileTrayScrollOffset(count)));
                                 if (FileTrayRemoveHitTest(cp, row)) {
+                                    if (items[index].storedCopy && !items[index].path.empty()) {
+                                        storedToDelete.push_back(items[index].path);
+                                    }
                                     items.erase(items.begin() + static_cast<std::ptrdiff_t>(index));
                                     changed = true;
                                 } else if (wParam & MK_CONTROL) {
@@ -38886,13 +39886,25 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                     picking = true;
                                 } else if (wasPressed) {
                                     for (FileTrayItem& i : items) i.selected = false;
-                                    const FileTrayItem& clicked = g_state.fileTrayItems[index];
+                                    FileTrayItem& clicked = items[index];
                                     if (clicked.isText) {
                                         toCopy = clicked.text;
+                                    } else if (clicked.missing ||
+                                               GetFileAttributesW(clicked.path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                                        clicked.missing = true;
+                                        missingName = clicked.name;
                                     } else {
                                         toOpen = clicked.path;
                                     }
+                                    g_layoutDirty = true;
                                 }
+                            } else if (count > 0 && !(wParam & MK_CONTROL)) {
+                                // Clicking the card background clears the pick.
+                                bool had = false;
+                                for (FileTrayItem& i : items) {
+                                    if (i.selected) { i.selected = false; had = true; }
+                                }
+                                if (had) g_layoutDirty = true;
                             }
                         }
                     }
@@ -38901,9 +39913,15 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         return 0;
                     }
                     if (changed) {
+                        DeleteStoredTrayPaths(storedToDelete);
                         SaveFileTray();
                         g_hoveredFileTrayRow = -1;
                         g_hoveredFileTrayAction = -1;
+                        g_layoutDirty = true;
+                        return 0;
+                    }
+                    if (!missingName.empty()) {
+                        SetFileTrayStatus(L"Файл недоступен: " + missingName, true, 3.0);
                         g_layoutDirty = true;
                         return 0;
                     }
@@ -39694,6 +40712,13 @@ DWORD WINAPI RenderThreadProc(void*) {
                     isHidden = (now - lastInteractionTime > frameSettings->autoHideIdleSeconds);
                 }
             }
+        }
+
+        const bool trayHotkeyWanted = frameSettings->fileTrayModule &&
+            NormalizedTabIndex(*frameSettings) == FileTrayTabIndex(*frameSettings) &&
+            (pinned || isHoverExpanded || hover) && !isHidden;
+        if (g_trayHotkeyActive.exchange(trayHotkeyWanted, std::memory_order_relaxed) != trayHotkeyWanted) {
+            NotifyKeyboardThreadSettingChanged();
         }
 
         static bool isFullscreen = false;
@@ -41089,7 +42114,8 @@ bool StartThreads() {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_settingsChangedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_mediaRefreshEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_stopEvent || !g_settingsChangedEvent) {
+    g_trayCopyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_stopEvent || !g_settingsChangedEvent || !g_trayCopyEvent) {
         return false;
     }
 
@@ -41109,6 +42135,7 @@ bool StartThreads() {
     g_mouseThread = CreateThread(nullptr, 0, MouseThreadProc, nullptr, 0, &g_mouseThreadId);
     g_notificationThread = CreateThread(nullptr, 0, NotificationThreadProc, nullptr, 0, nullptr);
     g_bluetoothThread = CreateThread(nullptr, 0, BluetoothThreadProc, nullptr, 0, nullptr);
+    g_trayCopyThread = CreateThread(nullptr, 0, TrayCopyThreadProc, nullptr, 0, nullptr);
     SubscribeDndNotification();
 
     return true;
@@ -41128,7 +42155,7 @@ void StopThreads() {
     g_running = false;
     WaitClipCopyThread();    // a received image being prepared for the clipboard
 
-    HANDLE handles[] = {g_renderThread, g_mediaThread, g_audioThread, g_audioSceneThread, g_weatherThread, g_lyricsThread, g_trafficThread, g_notificationThread, g_keyboardThread, g_mouseThread, g_bluetoothThread};
+    HANDLE handles[] = {g_renderThread, g_mediaThread, g_audioThread, g_audioSceneThread, g_weatherThread, g_lyricsThread, g_trafficThread, g_notificationThread, g_keyboardThread, g_mouseThread, g_bluetoothThread, g_trayCopyThread};
     for (HANDLE handle : handles) {
         if (handle) {
             // A hung clipboard owner, menu or drag can block the UI thread.
@@ -41155,6 +42182,11 @@ void StopThreads() {
     g_mouseThread = nullptr;
     g_mouseThreadId = 0;
     g_bluetoothThread = nullptr;
+    g_trayCopyThread = nullptr;
+    if (g_trayCopyEvent) {
+        CloseHandle(g_trayCopyEvent);
+        g_trayCopyEvent = nullptr;
+    }
     if (g_stopEvent) {
         CloseHandle(g_stopEvent);
         g_stopEvent = nullptr;

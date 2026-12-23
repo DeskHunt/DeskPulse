@@ -391,7 +391,7 @@ inline HWND g_edit2 = nullptr;               // "excluded apps" edit on the Clip
 inline bool g_genericEditActive = false;
 inline D2D1_RECT_F g_genericEditRect{};
 inline int g_page = 0;
-constexpr int kPageCount = 6;
+constexpr int kPageCount = 7;
 inline D2D1_RECT_F g_pageTabs[kPageCount];
 
 struct PageRow {
@@ -511,6 +511,16 @@ inline bool DiskSelectionHas(const std::wstring& sel, wchar_t lowerLetter) {
     return false;
 }
 
+// Bridges the right-click StripModeOverride mechanism and the Settings switch
+// without changing the existing persisted keys: the visible state is the
+// effective strip mode, and selecting it in Settings clears any local override.
+inline int EffectiveStripMode() {
+    const int setting = GetInt(L"Appearance.StripMode", 0) != 0 ? 1 : 0;
+    int overrideVal = GetInt(L"StripModeOverride", -1);
+    if (overrideVal >= 0 && GetInt(L"StripModeOverrideBase", -1) != setting) overrideVal = -1;
+    return overrideVal >= 0 ? (overrideVal != 0 ? 1 : 0) : setting;
+}
+
 inline void BuildPageRows() {
     g_pageRows.clear();
     g_genericEditActive = false;
@@ -610,7 +620,13 @@ inline void BuildPageRows() {
             info(L"Например: заряд наушников 14% — появится предупреждение «Заряд 14% — подключите зарядку».\nУведомление срабатывает один раз при пересечении порога и повторяется только после заряда выше порога на 2%.");
             info(L"Устройства, не сообщающие заряд, показываются как «Неизвестно».");
             break;
-        case 4:  // Clipboard
+        case 4:  // Clipboard + File Tray storage
+            toggle(L"Modules.FileTrayModule", L"File Tray — хранилище файлов");
+            choice(L"Modules.FileTrayStorageMode", L"Хранение файлов File Tray",
+                   {L"links", L"internal"}, {L"Ссылки на оригиналы", L"Внутренние копии"}, L"links");
+            number(L"Modules.FileTrayMaxItems", L"Максимум файлов File Tray", 1, 25, 1, 10);
+            toggle(L"Modules.FileTrayPersist", L"Сохранять File Tray после перезапуска");
+            info(L"File Tray и Clipboard History — отдельные списки: File Tray хранит файлы для переноса.\n«Ссылки» не копируют файлы; «Внутренние копии» копируют их в хранилище DeskPulse и удаляют копии при удалении из списка.");
             toggle(L"Modules.ClipboardTab", L"История буфера обмена");
             number(L"Modules.ClipboardMaxItems", L"Максимум записей", 1, 20, 1, 20);
             toggle(L"Modules.ClipboardSaveImages", L"Сохранять изображения");
@@ -640,6 +656,28 @@ inline void BuildPageRows() {
             info(g_hooks.timerStats ? g_hooks.timerStats() : std::wstring(L"Статистика недоступна"));
             info(L"Запуск: кнопка «Старт» здесь или на вкладке «Таймер» в острове.\nСеанс и время окончания сохраняются: после перезапуска таймер продолжает идти.");
             break;
+        case 6: {  // Island: mode, position and edge offsets
+            PageRow mode;
+            mode.type = PageRowType::Choice;
+            mode.action = PageAction::Cycle;
+            mode.key = L"Appearance.StripMode";
+            mode.label = L"Режим отображения";
+            mode.options = {L"0", L"1"};
+            mode.optionLabels = {L"Остров", L"Полоска"};
+            mode.value = EffectiveStripMode() ? L"Полоска" : L"Остров";
+            g_pageRows.push_back(std::move(mode));
+            choice(L"Appearance.Position", L"Положение острова",
+                   {L"top-center", L"top-left", L"top-right", L"bottom-center", L"bottom-left", L"bottom-right"},
+                   {L"Сверху по центру", L"Сверху слева", L"Сверху справа",
+                    L"Снизу по центру", L"Снизу слева", L"Снизу справа"},
+                   L"top-center");
+            number(L"Appearance.OffsetX", L"Отступ по горизонтали, px", -600, 600, 5, 0);
+            number(L"Appearance.OffsetY", L"Отступ от края по вертикали, px", -200, 400, 5, 0);
+            info(L"Режим и положение применяются сразу и сохраняются по кнопке «Сохранить».\nТе же настройки доступны в правом контекстном меню острова.");
+            info(L"Положительный X сдвигает вправо, отрицательный — влево.\nY задаёт отступ сверху или снизу; за пределы рабочей области остров не выходит.");
+            info(L"Верхние вырезы macOS и Windows доступны только у верхнего края.\nПри переключении на нижнее положение остров временно принимает форму панели.");
+            break;
+        }
         default: break;
     }
 
@@ -745,6 +783,13 @@ inline void HandleGenericClick(int rowIndex, int sub) {
             break;
         case PageAction::Cycle: {
             if (r.options.empty()) break;
+            if (r.key == L"Appearance.StripMode") {
+                const int next = EffectiveStripMode() ? 0 : 1;
+                SetAndBroadcast(L"StripModeOverride", L"-1");
+                SetAndBroadcast(L"StripModeOverrideBase", L"0");
+                PushSetting(L"Appearance.StripMode", next ? L"1" : L"0");
+                break;
+            }
             size_t cur = 0;
             const std::wstring curId = GetStr(r.key.c_str(), L"");
             for (size_t i = 0; i < r.options.size(); ++i) if (r.options[i] == curId) { cur = i; break; }
@@ -981,7 +1026,7 @@ inline void ComputeLayout() {
     g_rcClose = Rc(608, 632, 732, 668);
 
     // Settings page tabs in the header.
-    static const float kTabW[kPageCount] = {96.0f, 82.0f, 88.0f, 92.0f, 76.0f, 82.0f};
+    static const float kTabW[kPageCount] = {86.0f, 72.0f, 78.0f, 82.0f, 68.0f, 68.0f, 72.0f};
     float tabX = 300.0f;
     for (int i = 0; i < kPageCount; ++i) {
         g_pageTabs[i] = Rc(tabX, 38.0f, tabX + kTabW[i], 68.0f);
@@ -1588,7 +1633,7 @@ inline void DrawDropdownList() {
 }
 
 inline void DrawPageTabs(const D2D1_COLOR_F& accent) {
-    static const wchar_t* kLabels[kPageCount] = {L"Основное", L"Модули", L"Монитор", L"Bluetooth", L"Буфер", L"Таймер"};
+    static const wchar_t* kLabels[kPageCount] = {L"Основное", L"Модули", L"Монитор", L"Bluetooth", L"Буфер", L"Таймер", L"Остров"};
     for (int i = 0; i < kPageCount; ++i) {
         const D2D1_RECT_F& r = g_pageTabs[i];
         const bool active = (i == g_page);

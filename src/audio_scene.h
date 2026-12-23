@@ -230,6 +230,20 @@ inline void Refresh() {
 
 inline void CommitEndpointChange() { Refresh(); }
 
+// Called from the Windows endpoint-volume callback (not only DeskPulse's own
+// slider) so the Audio Scene dashboard reads the new level without waiting for
+// the periodic Refresh. Never opens endpoints or invokes COM here.
+inline void ApplySystemReading(int percent, bool muted) {
+    percent = std::clamp(percent, 0, 100);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_state.valid || g_state.masterPercent != percent || g_state.muted != muted) {
+        g_state.masterPercent = percent;
+        g_state.muted = muted;
+        g_state.valid = true;
+        g_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 inline bool SetMasterPercent(int pct) {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
