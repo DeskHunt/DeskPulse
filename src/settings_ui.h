@@ -1,0 +1,2226 @@
+#pragma once
+// DeskPulse — settings window.
+// A self-drawn dark Direct2D window (no stock Win32 dialogs): appearance,
+// accent-coloured outline, opacity 0..100, six backgrounds, and a reorderable
+// tab list. Visual options are previewed live through an in-memory copy of the
+// settings store; "Сохранить" writes it to disk, closing without saving puts
+// the previous snapshot back.
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <dwmapi.h>
+#include <commctrl.h>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
+#include <wrl/client.h>
+#include <string>
+#include <vector>
+#include <utility>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <cwchar>
+#include "wh_compat.h"
+#include "autostart.h"
+
+namespace SettingsUI {
+
+using Microsoft::WRL::ComPtr;
+
+// ── tiny setting helpers ─────────────────────────────────────────────────────
+struct UiHooks {
+    void (*clearClipboard)() = nullptr;
+    void (*timerPrimary)() = nullptr;
+    void (*timerReset)() = nullptr;
+    void (*timerSkip)() = nullptr;
+    std::wstring (*timerPrimaryLabel)() = nullptr;
+    std::wstring (*timerStatus)() = nullptr;
+    std::wstring (*timerStats)() = nullptr;
+};
+inline UiHooks g_hooks;
+
+inline std::wstring GetStr(const wchar_t* k, const wchar_t* def = L"") {
+    const std::wstring v = WhCompat::GetString(k);
+    return v.empty() ? std::wstring(def) : v;
+}
+inline int GetInt(const wchar_t* k, int def) {
+    const std::wstring v = WhCompat::GetString(k);
+    return v.empty() ? def : _wtoi(v.c_str());
+}
+inline bool GetBool(const wchar_t* k, bool def) {
+    const std::wstring v = WhCompat::GetString(k);
+    if (v.empty()) return def;
+    return !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
+}
+
+// Writes to the in-memory store without touching disk. Returns true if changed.
+inline bool SetTransient(const wchar_t* key, const std::wstring& value) {
+    std::lock_guard<std::mutex> lock(WhCompat::Mutex());
+    auto& store = WhCompat::Store();
+    auto it = store.find(key);
+    if (it != store.end() && it->second == value) return false;
+    store[key] = value;
+    return true;
+}
+
+inline std::vector<std::pair<std::wstring, std::wstring>> SnapshotStore() {
+    std::lock_guard<std::mutex> lock(WhCompat::Mutex());
+    const auto& store = WhCompat::Store();
+    return std::vector<std::pair<std::wstring, std::wstring>>(store.begin(), store.end());
+}
+inline void RestoreStore(const std::vector<std::pair<std::wstring, std::wstring>>& snap) {
+    std::lock_guard<std::mutex> lock(WhCompat::Mutex());
+    auto& store = WhCompat::Store();
+    std::wstring lastScene;
+    const auto sceneIt = store.find(L"Scene.Last");
+    if (sceneIt != store.end()) lastScene = sceneIt->second;
+    store.clear();
+    for (const auto& kv : snap) store[kv.first] = kv.second;
+    // Last selected scene is app state, not an appearance change previewed by
+    // this window; Discard must not roll it back.
+    if (!lastScene.empty()) store[L"Scene.Last"] = lastScene;
+}
+
+// Every monitor runs its own DeskPulse instance. Live previews are forwarded to
+// all overlay windows with WM_COPYDATA; Save/Cancel broadcasts a reload so all
+// instances end up on the same saved state.
+inline constexpr ULONG_PTR kSettingCopyDataMagic = 0x44505350;  // 'DPSP'
+inline constexpr UINT kReloadSettingsMessage = WM_APP + 0x451;
+
+inline BOOL CALLBACK BroadcastSettingProc(HWND h, LPARAM lp) {
+    wchar_t cls[64] = {};
+    if (!GetClassNameW(h, cls, 64)) return TRUE;
+    // Overlays preview the change live; an open Settings window also follows
+    // theme / accent changes so both windows always look the same.
+    if (wcscmp(cls, L"DeskPulse.Overlay") != 0 && wcscmp(cls, L"DeskPulse.Settings") != 0) return TRUE;
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(h, WM_COPYDATA, 0, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 150, &res);
+    return TRUE;
+}
+inline void BroadcastSetting(const wchar_t* key, const wchar_t* value) {
+    std::wstring payload(key);
+    payload.push_back(L'\0');
+    payload += value ? value : L"";
+    payload.push_back(L'\0');
+    COPYDATASTRUCT cds{};
+    cds.dwData = kSettingCopyDataMagic;
+    cds.cbData = static_cast<DWORD>(payload.size() * sizeof(wchar_t));
+    cds.lpData = payload.data();
+    EnumWindows(BroadcastSettingProc, reinterpret_cast<LPARAM>(&cds));
+}
+
+inline BOOL CALLBACK BroadcastReloadProc(HWND h, LPARAM) {
+    wchar_t cls[64] = {};
+    if (GetClassNameW(h, cls, 64) && wcscmp(cls, L"DeskPulse.Overlay") == 0) {
+        PostMessageW(h, kReloadSettingsMessage, 0, 0);
+    }
+    return TRUE;
+}
+inline void BroadcastReloadToOverlays() { EnumWindows(BroadcastReloadProc, 0); }
+
+// ── system volume (COM-safe init/uninit) ─────────────────────────────────────
+inline int GetSystemVolumePercent() {
+    int pct = -1;
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitCom = (comHr == S_OK || comHr == S_FALSE);
+    IMMDeviceEnumerator* en = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en)) && en) {
+        IMMDevice* dev = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev) {
+            IAudioEndpointVolume* vol = nullptr;
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol)) && vol) {
+                float scalar = 0.f;
+                if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&scalar))) pct = (int)(scalar * 100.f + 0.5f);
+                vol->Release();
+            }
+            dev->Release();
+        }
+        en->Release();
+    }
+    if (uninitCom) CoUninitialize();
+    return pct;
+}
+
+inline void SetSystemVolumePercent(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitCom = (comHr == S_OK || comHr == S_FALSE);
+    IMMDeviceEnumerator* en = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en)) && en) {
+        IMMDevice* dev = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev) {
+            IAudioEndpointVolume* vol = nullptr;
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol)) && vol) {
+                vol->SetMasterVolumeLevelScalar(pct / 100.f, nullptr);
+                vol->Release();
+            }
+            dev->Release();
+        }
+        en->Release();
+    }
+    if (uninitCom) CoUninitialize();
+}
+
+// ── options ──────────────────────────────────────────────────────────────────
+struct NamedOption { const wchar_t* id; const wchar_t* label; };
+
+inline const NamedOption kBackdrops[] = {
+    {L"blur", L"Размытие (Blur)"},
+    {L"acrylic", L"Акрил (Acrylic)"},
+    {L"matte", L"Матовый"},
+    {L"gradient", L"Градиент"},
+    {L"aurora", L"Аврора"},
+    {L"none", L"Без фона"},
+};
+constexpr int kBackdropCount = 6;
+
+inline const NamedOption kBaseThemes[] = {
+    {L"dark", L"Тёмная"},
+    {L"light", L"Светлая"},
+};
+constexpr int kThemeCount = 2;
+
+struct AccentOption { const wchar_t* id; const wchar_t* label; uint32_t rgb; };
+inline const AccentOption kAccents[] = {
+    {L"cyan", L"Голубой", 0x5CC8FF},
+    {L"blue", L"Синий", 0x4D8DFF},
+    {L"indigo", L"Индиго", 0x6C7BFF},
+    {L"purple", L"Фиолетовый", 0xB06CFF},
+    {L"magenta", L"Пурпурный", 0xE05CFF},
+    {L"pink", L"Розовый", 0xFF6FB5},
+    {L"red", L"Красный", 0xFF4D5E},
+    {L"coral", L"Коралловый", 0xFF7A5C},
+    {L"orange", L"Оранжевый", 0xFF9A3D},
+    {L"amber", L"Янтарный", 0xFFC857},
+    {L"yellow", L"Жёлтый", 0xFFE45C},
+    {L"lime", L"Лаймовый", 0xB6E85A},
+    {L"green", L"Зелёный", 0x57D38C},
+    {L"teal", L"Бирюзовый", 0x2ED3B7},
+    {L"silver", L"Серебристый", 0xC7D2E5},
+};
+constexpr int kAccentCount = 15;
+
+// Shape styles shared with the island's right-click menu and LoadSettings via
+// the single Appearance.ShapeStyle config key.
+struct ShapeOption { const wchar_t* id; const wchar_t* line1; const wchar_t* line2; bool topOnly; };
+inline const ShapeOption kShapes[] = {
+    {L"pill", L"Остров", L"iPhone", false},
+    {L"w11", L"Панель", L"Windows 11", false},
+    {L"notch", L"Вырез", L"macOS", true},
+    {L"winnotch", L"Вырез", L"Windows", true},
+};
+constexpr int kShapeCount = 4;
+
+struct TabRowDef { const wchar_t* kind; const wchar_t* label; const wchar_t* toggleKey; };
+inline const TabRowDef kTabRows[] = {
+    {L"calendar", L"Календарь", L"Modules.CalendarTab"},
+    {L"weather", L"Погода", L"Modules.Weather"},
+    {L"hardware", L"CPU / мониторинг", L"Modules.HardwareMonitorModule"},
+    {L"bluetooth", L"Bluetooth", L"Modules.BluetoothTab"},
+    {L"volume", L"Громкость", L"Modules.Volume"},
+    {L"clipboard", L"Clipboard History", L"Modules.ClipboardTab"},
+    {L"timer", L"DeskTimer", L"Modules.TimerModule"},
+};
+constexpr int kRowCount = 7;
+
+inline const TabRowDef* FindRowDef(const std::wstring& kind) {
+    for (const auto& d : kTabRows) {
+        if (kind == d.kind) return &d;
+    }
+    return nullptr;
+}
+inline bool IsVisibleKind(const std::wstring& kind) { return FindRowDef(kind) != nullptr; }
+
+inline std::vector<std::wstring> FullTabOrderFromStore() {
+    static const wchar_t* kHidden[] = {L"airquality", L"transfers", L"filetray", L"clipboard"};
+    static const wchar_t* kAll[] = {L"calendar", L"weather", L"airquality", L"transfers", L"hardware",
+                                    L"filetray", L"clipboard", L"bluetooth", L"volume", L"timer", L"lyrics"};
+    auto isKnown = [](const std::wstring& s) {
+        for (const wchar_t* k : kAll) if (s == k) return true;
+        return false;
+    };
+    std::vector<std::wstring> out;
+    const std::wstring raw = GetStr(L"Modules.TabOrder", L"");
+    size_t start = 0;
+    while (start <= raw.size()) {
+        const size_t comma = raw.find(L',', start);
+        std::wstring token = raw.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
+        while (!token.empty() && (token.front() == L' ' || token.front() == L'\t')) token.erase(token.begin());
+        while (!token.empty() && (token.back() == L' ' || token.back() == L'\t' || token.back() == L'\r' || token.back() == L'\n')) token.pop_back();
+        if (isKnown(token) && std::find(out.begin(), out.end(), token) == out.end()) out.push_back(token);
+        if (comma == std::wstring::npos) break;
+        start = comma + 1;
+    }
+    for (const wchar_t* k : kAll) {
+        if (std::find(out.begin(), out.end(), k) == out.end()) out.push_back(k);
+    }
+    (void)kHidden;
+    return out;
+}
+
+// ── colours ──────────────────────────────────────────────────────────────────
+inline D2D1_COLOR_F C(uint32_t rgb, float a = 1.0f) {
+    return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
+}
+inline COLORREF ToColorRef(uint32_t rgb) {
+    return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+// The Settings window follows the same BaseTheme + AccentName pair as the
+// island. Palette entries are mutable so switching theme at runtime recolours
+// every card, field, text and the native title bar immediately.
+inline uint32_t kColBg = 0x0F1015;
+inline uint32_t kColCard = 0x181A21;
+inline uint32_t kColCardBorder = 0x272B35;
+inline uint32_t kColField = 0x20232C;
+inline uint32_t kColFieldBorder = 0x333846;
+inline uint32_t kColText = 0xF3F5FA;
+inline uint32_t kColMuted = 0x99A1B3;
+inline uint32_t kColSubtle = 0x6E7688;
+inline uint32_t kColDanger = 0xFF6B6B;
+inline uint32_t kColFieldHover = 0x282C37;
+inline uint32_t kColPopup = 0x1C1F27;
+inline uint32_t kColPos = 0x57D38C;
+inline uint32_t kColNeg = 0xFF6B6B;
+inline bool g_lightTheme = false;
+
+inline int g_themeIndex = 0;
+inline void UpdatePalette() {
+    g_lightTheme = (g_themeIndex == 1);
+    if (g_lightTheme) {
+        kColBg = 0xEEF2F9;
+        kColCard = 0xFFFFFF;
+        kColCardBorder = 0xD5DCE9;
+        kColField = 0xF4F6FB;
+        kColFieldBorder = 0xC7D0E0;
+        kColText = 0x161B26;
+        kColMuted = 0x586274;
+        kColSubtle = 0x7B8598;
+        kColDanger = 0xE5484D;
+        kColFieldHover = 0xE7ECF5;
+        kColPopup = 0xFFFFFF;
+        kColPos = 0x1F9D63;
+        kColNeg = 0xE5484D;
+    } else {
+        kColBg = 0x0F1015;
+        kColCard = 0x181A21;
+        kColCardBorder = 0x272B35;
+        kColField = 0x20232C;
+        kColFieldBorder = 0x333846;
+        kColText = 0xF3F5FA;
+        kColMuted = 0x99A1B3;
+        kColSubtle = 0x6E7688;
+        kColDanger = 0xFF6B6B;
+        kColFieldHover = 0x282C37;
+        kColPopup = 0x1C1F27;
+        kColPos = 0x57D38C;
+        kColNeg = 0xFF6B6B;
+    }
+}
+
+inline int g_accentIndex = 0;
+inline D2D1_COLOR_F AccentColor() { return C(kAccents[g_accentIndex].rgb); }
+// Text/ticks drawn on top of an accent-filled surface stay dark in both themes.
+inline D2D1_COLOR_F AccentInk() { return C(0x10141C); }
+
+// ── state ────────────────────────────────────────────────────────────────────
+inline HWND g_wnd = nullptr;
+inline HWND g_edit = nullptr;
+inline void (*g_applyFn)() = nullptr;
+inline HFONT g_editFont = nullptr;
+inline HBRUSH g_editBrush = nullptr;
+inline bool g_loading = true;
+inline bool g_dirty = false;
+inline bool HasUnsavedPreview() { return g_wnd && IsWindow(g_wnd) && g_dirty; }
+inline ULONGLONG g_savedFlashUntil = 0;
+inline std::vector<std::pair<std::wstring, std::wstring>> g_snapshot;
+
+inline int g_backdropIndex = 0;
+inline int g_opacity = 100;
+inline int g_volume = 50;
+inline bool g_topmost = true;
+inline bool g_autostart = false;
+inline bool g_media = true;
+inline bool g_calTime = true;
+inline int g_shapeIndex = 0;
+inline D2D1_RECT_F g_shapeCards[kShapeCount];
+inline std::wstring g_city;
+
+struct RowUi {
+    std::wstring kind;
+    bool checked = true;
+    D2D1_RECT_F row{};
+    D2D1_RECT_F cb{};
+    D2D1_RECT_F up{};
+    D2D1_RECT_F down{};
+};
+inline RowUi g_rows[kRowCount];
+
+// Open dropdown list (Background / Theme fields open a real option list now
+// instead of cycling with arrow buttons).
+enum class DropKind { None, Backdrop, Theme };
+inline DropKind g_dropOpen = DropKind::None;
+constexpr float kRowsTopDip = 194.0f;
+constexpr float kRowHDip = 46.0f;
+constexpr float kSwatchRow0Y = 199.0f;
+constexpr float kSwatchRow1Y = 220.0f;
+constexpr float kSwatchCol0X = 267.0f;
+constexpr float kSwatchStepX = 21.0f;
+constexpr float kSwatchRow1Offset = 10.5f;
+constexpr int kSwatchPerRow = 8;
+inline float SwatchCenterX(int i) {
+    return kSwatchCol0X + (i % kSwatchPerRow) * kSwatchStepX + (i >= kSwatchPerRow ? kSwatchRow1Offset : 0.0f);
+}
+
+// ── extra settings pages (Modules / Monitor / Bluetooth / Clipboard / Timer) ─
+// They share one generic list renderer: every page is a vertical list of
+// toggles, choices, numbers, buttons, edit fields and info notes.
+enum class PageRowType { Toggle, Choice, Number, Button, Info, Edit };
+enum class PageAction { None, Toggle, Cycle, Number, ClearClipboard, TimerPrimary, TimerReset, TimerSkip, SelectAllDisks, SelectNoDisks };
+
+inline HWND g_edit2 = nullptr;               // "excluded apps" edit on the Clipboard page
+inline bool g_genericEditActive = false;
+inline D2D1_RECT_F g_genericEditRect{};
+inline int g_page = 0;
+constexpr int kPageCount = 6;
+inline D2D1_RECT_F g_pageTabs[kPageCount];
+
+struct PageRow {
+    PageRowType type = PageRowType::Info;
+    PageAction action = PageAction::None;
+    std::wstring key;
+    std::wstring label;
+    std::wstring value;
+    bool checked = false;
+    int number = 0;
+    int minV = 0, maxV = 100, step = 1;
+    bool danger = false;
+    bool compact = false;   // shorter row (disk checkboxes / bulk buttons)
+    std::vector<std::wstring> options;
+    std::vector<std::wstring> optionLabels;
+    D2D1_RECT_F rect{};
+    D2D1_RECT_F minusRect{};
+    D2D1_RECT_F plusRect{};
+    D2D1_RECT_F cbRect{};
+    D2D1_RECT_F editRect{};
+};
+inline std::vector<PageRow> g_pageRows;
+
+inline int GenericRowId(int row, int sub = 0) { return 500 + row * 10 + sub; }
+inline int PageTabId(int page) { return 400 + page; }
+
+inline float g_scale = 1.0f;
+inline int g_hot = 0;
+inline int g_activeSlider = 0;
+inline int g_dragRow = -1;
+inline bool g_dragMoved = false;
+inline POINT g_dragStart{};
+inline POINT g_mouse{-1, -1};
+
+// layout rects, in physical pixels
+inline D2D1_RECT_F g_rcCardAppearance{}, g_rcCardSystem{}, g_rcCardTabs{};
+inline D2D1_RECT_F g_rcBackdrop{}, g_rcTheme{};
+inline D2D1_RECT_F g_swatches[kAccentCount];
+inline D2D1_RECT_F g_rcOpacity{}, g_rcVolume{}, g_rcCityLabel{}, g_rcCity{};
+inline D2D1_RECT_F g_rcTopmost{}, g_rcAutostart{}, g_rcMedia{}, g_rcCalTime{}, g_rcReset{};
+inline D2D1_RECT_F g_rcSave{}, g_rcClose{};
+
+inline float P(float dip) { return dip * g_scale; }
+inline D2D1_RECT_F Rc(float l, float t, float r, float b) {
+    return D2D1::RectF(l * g_scale, t * g_scale, r * g_scale, b * g_scale);
+}
+inline bool InRect(const D2D1_RECT_F& r, int x, int y) {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+// hit ids
+enum : int {
+    ID_NONE = 0,
+    ID_BACKDROP_FIELD, ID_THEME_FIELD,
+    ID_SAVE, ID_CLOSE, ID_TOPMOST, ID_AUTOSTART, ID_MEDIA, ID_CALTIME, ID_RESET,
+    ID_SWATCH_BASE = 200,
+    ID_SHAPE_BASE = 250,
+    ID_OPACITY = 40, ID_VOLUME = 41,
+    ID_DROPDOWN_ITEM_BASE = 60,
+    ID_ROW_BASE = 100,  // + row*10 + (0 row, 1 checkbox, 2 up, 3 down)
+};
+inline int RowId(int row, int sub) { return ID_ROW_BASE + row * 10 + sub; }
+
+inline void ApplyLive() {
+    g_dirty = true;
+    if (g_applyFn) g_applyFn();
+}
+inline void ApplyThrottled() {
+    static ULONGLONG last = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - last >= 35 || now < last) {
+        last = now;
+        g_dirty = true;
+        if (g_applyFn) g_applyFn();
+    }
+}
+
+// Stores a value in memory, forwards it to every overlay instance, and returns
+// true when it actually changed.
+inline bool SetAndBroadcast(const wchar_t* key, const std::wstring& value) {
+    if (!SetTransient(key, value)) return false;
+    BroadcastSetting(key, value.c_str());
+    return true;
+}
+inline void PushSetting(const wchar_t* key, const std::wstring& value) {
+    if (SetAndBroadcast(key, value)) ApplyLive();
+}
+
+// ── generic settings pages ──────────────────────────────────────────────────
+inline void CollectFixedDrives(std::vector<std::wstring>& ids, std::vector<std::wstring>& labels) {
+    ids.clear(); labels.clear();
+    const DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
+        const wchar_t upper = static_cast<wchar_t>(L'A' + i);
+        wchar_t root[4] = {upper, L':', L'\\', 0};
+        const UINT type = GetDriveTypeW(root);
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+        ULARGE_INTEGER avail = {}, total = {}, totalFree = {};
+        if (!GetDiskFreeSpaceExW(root, &avail, &total, &totalFree) || total.QuadPart == 0) continue;
+        ids.push_back(std::wstring(1, static_cast<wchar_t>(L'a' + i)));
+        labels.push_back(std::wstring(L"Диск ") + upper + L":");
+    }
+}
+
+inline bool DiskSelectionIsAll(const std::wstring& sel) {
+    return sel.empty() || _wcsicmp(sel.c_str(), L"all") == 0 || _wcsicmp(sel.c_str(), L"system") == 0;
+}
+
+inline bool DiskSelectionHas(const std::wstring& sel, wchar_t lowerLetter) {
+    if (DiskSelectionIsAll(sel)) return true;
+    if (_wcsicmp(sel.c_str(), L"none") == 0) return false;
+    for (wchar_t c : sel) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        if (c == lowerLetter) return true;
+    }
+    return false;
+}
+
+inline void BuildPageRows() {
+    g_pageRows.clear();
+    g_genericEditActive = false;
+    if (g_page <= 0) return;
+
+    auto toggle = [&](const wchar_t* key, const wchar_t* label, bool def = true) {
+        PageRow r; r.type = PageRowType::Toggle; r.action = PageAction::Toggle;
+        r.key = key; r.label = label; r.checked = GetBool(key, def);
+        g_pageRows.push_back(std::move(r));
+    };
+    auto number = [&](const wchar_t* key, const wchar_t* label, int lo, int hi, int step, int def) {
+        PageRow r; r.type = PageRowType::Number; r.action = PageAction::Number;
+        r.key = key; r.label = label; r.minV = lo; r.maxV = hi; r.step = step;
+        r.number = std::clamp(GetInt(key, def), lo, hi);
+        r.value = std::to_wstring(r.number);
+        g_pageRows.push_back(std::move(r));
+    };
+    auto choice = [&](const wchar_t* key, const wchar_t* label,
+                      std::vector<std::wstring> ids, std::vector<std::wstring> labels, const wchar_t* def) {
+        PageRow r; r.type = PageRowType::Choice; r.action = PageAction::Cycle;
+        r.key = key; r.label = label; r.options = std::move(ids); r.optionLabels = std::move(labels);
+        const std::wstring cur = GetStr(key, def);
+        r.value = cur;
+        for (size_t i = 0; i < r.options.size(); ++i) {
+            if (r.options[i] == cur) { r.value = r.optionLabels[i]; break; }
+        }
+        g_pageRows.push_back(std::move(r));
+    };
+    auto button = [&](PageAction action, const wchar_t* label, bool danger = false) {
+        PageRow r; r.type = PageRowType::Button; r.action = action; r.label = label; r.value = label; r.danger = danger;
+        g_pageRows.push_back(std::move(r));
+    };
+    auto info = [&](const std::wstring& text) {
+        PageRow r; r.type = PageRowType::Info; r.label = text;
+        g_pageRows.push_back(std::move(r));
+    };
+    auto edit = [&](const wchar_t* key, const wchar_t* label) {
+        PageRow r; r.type = PageRowType::Edit; r.key = key; r.label = label; r.value = GetStr(key, L"");
+        g_pageRows.push_back(std::move(r));
+    };
+
+    switch (g_page) {
+        case 1:  // Modules
+            toggle(L"Modules.Media", L"Медиаплеер");
+            toggle(L"Modules.HardwareMonitorModule", L"System Monitor (CPU / RAM / GPU / сеть / диски)");
+            toggle(L"Modules.BluetoothTab", L"Bluetooth");
+            toggle(L"Modules.Volume", L"Audio (громкость)");
+            toggle(L"Modules.CalendarTab", L"Календарь");
+            toggle(L"Modules.CalendarShowTime", L"Показывать время в календаре");
+            toggle(L"Modules.Weather", L"Погода");
+            toggle(L"Modules.ClipboardTab", L"Clipboard History (буфер обмена)");
+            toggle(L"Modules.TimerModule", L"DeskTimer (таймер и Pomodoro)");
+            toggle(L"Modules.BluetoothIndicator", L"Bluetooth: показывать в компактной панели", true);
+            info(L"Отключённый модуль не работает в фоне и не показывает интерфейс.\nГалочка «в компактной панели» скрывает только индикатор — модуль продолжает работать.");
+            break;
+        case 2: {  // System monitor
+            toggle(L"Modules.HardwareShowCpu", L"Показывать CPU");
+            toggle(L"Modules.HardwareShowRam", L"Показывать RAM");
+            toggle(L"Modules.HardwareShowGpu", L"Показывать GPU");
+            toggle(L"Modules.HardwareShowDisk", L"Показывать диски");
+            toggle(L"Modules.HardwareShowNetUp", L"Показывать сеть: отдача (Net Up)");
+            toggle(L"Modules.HardwareShowNetDown", L"Показывать сеть: загрузка (Net Down)");
+            choice(L"Modules.HardwareNetUnits", L"Единицы сети",
+                   {L"kbs", L"mbs"}, {L"КБ/с", L"МБ/с"}, L"kbs");
+            number(L"Modules.HardwareRefreshMs", L"Частота обновления, мс", 250, 5000, 250, 1000);
+            {
+                std::vector<std::wstring> ids, labels;
+                CollectFixedDrives(ids, labels);
+                const std::wstring sel = GetStr(L"Modules.HardwareDiskDrive", L"all");
+                if (ids.empty()) {
+                    info(L"Логические диски не найдены. Подключите диск и откройте настройки снова.");
+                } else {
+                    for (size_t i = 0; i < ids.size(); ++i) {
+                        PageRow r; r.type = PageRowType::Toggle; r.action = PageAction::Toggle;
+                        r.key = L"Modules.HardwareDiskDrive@" + ids[i];
+                        r.label = labels[i];
+                        r.checked = DiskSelectionHas(sel, ids[i].empty() ? L'c' : ids[i][0]);
+                        r.compact = true;
+                        g_pageRows.push_back(std::move(r));
+                    }
+                }
+                PageRow all; all.type = PageRowType::Button; all.action = PageAction::SelectAllDisks;
+                all.label = L"Выбрать все диски"; all.value = all.label; all.compact = true;
+                g_pageRows.push_back(std::move(all));
+                PageRow none; none.type = PageRowType::Button; none.action = PageAction::SelectNoDisks;
+                none.label = L"Снять все диски"; none.value = none.label; none.compact = true;
+                g_pageRows.push_back(std::move(none));
+            }
+            break;
+        }
+        case 3:  // Bluetooth
+            toggle(L"Modules.BluetoothLowBattery", L"Уведомления о низком заряде");
+            number(L"Modules.BtThresholdWarn", L"Порог предупреждения, %", 1, 100, 1, 30);
+            number(L"Modules.BtThresholdLow", L"Низкий заряд, %", 1, 100, 1, 15);
+            number(L"Modules.BtThresholdCritical", L"Критический заряд, %", 1, 100, 1, 5);
+            toggle(L"Modules.BluetoothShowBattery", L"Показывать заряд устройств на вкладке Bluetooth");
+            info(L"Например: заряд наушников 14% — появится предупреждение «Заряд 14% — подключите зарядку».\nУведомление срабатывает один раз при пересечении порога и повторяется только после заряда выше порога на 2%.");
+            info(L"Устройства, не сообщающие заряд, показываются как «Неизвестно».");
+            break;
+        case 4:  // Clipboard
+            toggle(L"Modules.ClipboardTab", L"История буфера обмена");
+            number(L"Modules.ClipboardMaxItems", L"Максимум записей", 1, 20, 1, 20);
+            toggle(L"Modules.ClipboardSaveImages", L"Сохранять изображения");
+            edit(L"Modules.ClipboardExcludedApps", L"Не сохранять из приложений (через запятую)");
+            {
+                PageRow r; r.type = PageRowType::Button; r.action = PageAction::ClearClipboard;
+                r.label = L"Очистить историю"; r.value = L"Очистить историю"; r.danger = true;
+                g_pageRows.push_back(std::move(r));
+            }
+            info(L"Файлы из истории можно перетаскивать мышью в любую папку Проводника или на рабочий стол.\nКлик по строке возвращает содержимое в буфер обмена.");
+            info(L"История хранится только локально и шифруется ключом Windows (DPAPI).\nСодержимое буфера не передаётся в интернет и не пишется в диагностические логи.");
+            break;
+        case 5:  // DeskTimer
+            toggle(L"Modules.TimerModule", L"DeskTimer включён");
+            choice(L"Modules.TimerProfile", L"Профиль",
+                   {L"pomodoro", L"deep", L"long", L"custom"},
+                   {L"Pomodoro 25/5", L"Deep Work 50/10", L"Long Focus 90/15", L"Пользовательский"}, L"pomodoro");
+            number(L"Modules.PomodoroWorkMinutes", L"Работа, мин", 1, 180, 1, 25);
+            number(L"Modules.PomodoroBreakMinutes", L"Короткий перерыв, мин", 1, 60, 1, 5);
+            number(L"Modules.PomodoroLongBreakMinutes", L"Длинный перерыв, мин", 0, 90, 1, 15);
+            number(L"Modules.PomodoroCycles", L"Рабочих циклов до длинного перерыва", 1, 12, 1, 4);
+            toggle(L"Modules.TimerSound", L"Звуковой сигнал по завершении интервала");
+            info(g_hooks.timerStatus ? g_hooks.timerStatus() : std::wstring(L"Таймер недоступен"));
+            button(PageAction::TimerPrimary, g_hooks.timerPrimaryLabel ? g_hooks.timerPrimaryLabel().c_str() : L"Старт");
+            button(PageAction::TimerSkip, L"Пропустить интервал");
+            button(PageAction::TimerReset, L"Сбросить таймер", true);
+            info(g_hooks.timerStats ? g_hooks.timerStats() : std::wstring(L"Статистика недоступна"));
+            info(L"Запуск: кнопка «Старт» здесь или на вкладке «Таймер» в острове.\nСеанс и время окончания сохраняются: после перезапуска таймер продолжает идти.");
+            break;
+        default: break;
+    }
+
+    // Vertical layout of the generic rows.
+    float y = 90.0f;
+    for (PageRow& r : g_pageRows) {
+        int lines = 1;
+        if (r.type == PageRowType::Info) for (wchar_t c : r.label) if (c == L'\n') ++lines;
+        const float hDip = r.compact ? 24.0f : (r.type == PageRowType::Info) ? (lines > 1 ? 52.0f : 34.0f) : 34.0f;
+        r.rect = Rc(24.0f, y, 876.0f, y + hDip);
+        const D2D1_RECT_F& px = r.rect;
+        const float cy = (px.top + px.bottom) * 0.5f;
+        const float left = px.left, right = px.right;
+        if (r.type == PageRowType::Toggle) {
+            r.cbRect = D2D1::RectF(right - P(34.0f), cy - P(10.0f), right - P(14.0f), cy + P(10.0f));
+        } else if (r.type == PageRowType::Number) {
+            r.plusRect = D2D1::RectF(right - P(44.0f), px.top + P(3.0f), right - P(12.0f), px.bottom - P(3.0f));
+            r.minusRect = D2D1::RectF(right - P(90.0f), px.top + P(3.0f), right - P(58.0f), px.bottom - P(3.0f));
+        } else if (r.type == PageRowType::Edit) {
+            const float editL = left + P(330.0f);
+            r.editRect = D2D1::RectF(editL, px.top + P(3.0f), right - P(12.0f), px.bottom - P(3.0f));
+            g_genericEditRect = r.editRect;
+            g_genericEditActive = true;
+        }
+        y += hDip + (r.compact ? 1.0f : 5.0f);
+    }
+}
+
+inline void ApplyTimerProfile(const std::wstring& profile) {
+    PushSetting(L"Modules.TimerProfile", profile);
+    if (profile == L"pomodoro") {
+        PushSetting(L"Modules.PomodoroWorkMinutes", L"25");
+        PushSetting(L"Modules.PomodoroBreakMinutes", L"5");
+        PushSetting(L"Modules.PomodoroLongBreakMinutes", L"15");
+        PushSetting(L"Modules.PomodoroCycles", L"4");
+    } else if (profile == L"deep") {
+        PushSetting(L"Modules.PomodoroWorkMinutes", L"50");
+        PushSetting(L"Modules.PomodoroBreakMinutes", L"10");
+        PushSetting(L"Modules.PomodoroLongBreakMinutes", L"15");
+        PushSetting(L"Modules.PomodoroCycles", L"4");
+    } else if (profile == L"long") {
+        PushSetting(L"Modules.PomodoroWorkMinutes", L"90");
+        PushSetting(L"Modules.PomodoroBreakMinutes", L"15");
+        PushSetting(L"Modules.PomodoroLongBreakMinutes", L"20");
+        PushSetting(L"Modules.PomodoroCycles", L"2");
+    }
+}
+
+inline void HandleGenericClick(int rowIndex, int sub) {
+    BuildPageRows();
+    if (rowIndex < 0 || rowIndex >= static_cast<int>(g_pageRows.size())) return;
+    const PageRow r = g_pageRows[static_cast<size_t>(rowIndex)];
+    switch (r.action) {
+        case PageAction::Toggle: {
+            const std::wstring diskPrefix = L"Modules.HardwareDiskDrive@";
+            if (r.key.rfind(diskPrefix, 0) == 0) {
+                const wchar_t letter = static_cast<wchar_t>(towlower(r.key[diskPrefix.size()]));
+                std::vector<std::wstring> ids, labels;
+                CollectFixedDrives(ids, labels);
+                const std::wstring cur = GetStr(L"Modules.HardwareDiskDrive", L"all");
+                std::wstring letters;
+                if (DiskSelectionIsAll(cur)) {
+                    for (const std::wstring& id : ids) if (!id.empty()) letters.push_back(id[0]);
+                } else if (_wcsicmp(cur.c_str(), L"none") != 0) {
+                    for (wchar_t c : cur) {
+                        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+                        if (c >= L'a' && c <= L'z') letters.push_back(c);
+                    }
+                }
+                const size_t pos = letters.find(letter);
+                if (pos == std::wstring::npos) letters.push_back(letter);
+                else letters.erase(pos, 1);
+                std::sort(letters.begin(), letters.end());
+                letters.erase(std::unique(letters.begin(), letters.end()), letters.end());
+                bool allKnown = !ids.empty();
+                for (const std::wstring& id : ids) {
+                    if (!id.empty() && letters.find(id[0]) == std::wstring::npos) { allKnown = false; break; }
+                }
+                if (letters.empty()) {
+                    PushSetting(L"Modules.HardwareDiskDrive", L"none");
+                } else if (allKnown && letters.size() == ids.size()) {
+                    PushSetting(L"Modules.HardwareDiskDrive", L"all");
+                } else {
+                    std::wstring joined;
+                    for (size_t i = 0; i < letters.size(); ++i) {
+                        if (i) joined.push_back(L',');
+                        joined.push_back(letters[i]);
+                    }
+                    PushSetting(L"Modules.HardwareDiskDrive", joined);
+                }
+                break;
+            }
+            const bool next = !GetBool(r.key.c_str(), true);
+            PushSetting(r.key.c_str(), next ? L"1" : L"0");
+            if (!next && r.key == L"Modules.TimerModule" && g_hooks.timerReset) g_hooks.timerReset();
+            break;
+        }
+        case PageAction::SelectAllDisks:
+            PushSetting(L"Modules.HardwareDiskDrive", L"all");
+            break;
+        case PageAction::SelectNoDisks:
+            PushSetting(L"Modules.HardwareDiskDrive", L"none");
+            break;
+        case PageAction::Cycle: {
+            if (r.options.empty()) break;
+            size_t cur = 0;
+            const std::wstring curId = GetStr(r.key.c_str(), L"");
+            for (size_t i = 0; i < r.options.size(); ++i) if (r.options[i] == curId) { cur = i; break; }
+            const std::wstring next = r.options[(cur + 1) % r.options.size()];
+            if (r.key == L"Modules.TimerProfile") ApplyTimerProfile(next);
+            else PushSetting(r.key.c_str(), next);
+            break;
+        }
+        case PageAction::Number: {
+            int v = std::clamp(GetInt(r.key.c_str(), r.number), r.minV, r.maxV);
+            v = std::clamp(v + (sub == 2 ? r.step : -r.step), r.minV, r.maxV);
+            PushSetting(r.key.c_str(), std::to_wstring(v));
+            if (r.key.find(L"Modules.Pomodoro") == 0) PushSetting(L"Modules.TimerProfile", L"custom");
+            break;
+        }
+        case PageAction::ClearClipboard:
+            if (g_hooks.clearClipboard) g_hooks.clearClipboard();
+            g_dirty = true;
+            break;
+        case PageAction::TimerPrimary:
+            if (g_hooks.timerPrimary) g_hooks.timerPrimary();
+            break;
+        case PageAction::TimerReset:
+            if (g_hooks.timerReset) g_hooks.timerReset();
+            break;
+        case PageAction::TimerSkip:
+            if (g_hooks.timerSkip) g_hooks.timerSkip();
+            break;
+        default:
+            break;
+    }
+}
+
+// ── device resources (Direct2D / DirectWrite) ────────────────────────────────
+inline ComPtr<ID2D1Factory> g_d2d;
+inline ComPtr<IDWriteFactory> g_dw;
+inline ComPtr<ID2D1HwndRenderTarget> g_rt;
+inline ComPtr<ID2D1SolidColorBrush> g_brush;
+inline ComPtr<ID2D1StrokeStyle> g_roundStroke;
+inline ComPtr<IDWriteTextFormat> g_fmtTitle, g_fmtH2, g_fmtBody, g_fmtBold;
+inline ComPtr<IDWriteTextFormat> g_fmtSmall, g_fmtSmallBold, g_fmtBodyMid, g_fmtBoldMid, g_fmtSmallMid;
+inline ComPtr<IDWriteTextFormat> g_fmtCenter, g_fmtBoldCenter, g_fmtSmallCenter, g_fmtSmallBoldCenter;
+inline ComPtr<IDWriteTextFormat> g_fmtRight, g_fmtBoldRight, g_fmtSmallRight;
+
+inline void EnsureFactories() {
+    if (!g_d2d) D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), nullptr,
+                                  reinterpret_cast<void**>(g_d2d.GetAddressOf()));
+    if (!g_dw) DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown**>(g_dw.GetAddressOf()));
+    if (g_d2d && !g_roundStroke) {
+        const D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        g_d2d->CreateStrokeStyle(sp, nullptr, 0, &g_roundStroke);
+    }
+}
+
+// Text formats bake their font size at creation, so they are rebuilt whenever
+// the window's DPI scale changes.
+inline void EnsureFormats() {
+    static float builtScale = -1.0f;
+    if (g_fmtTitle && std::fabs(builtScale - g_scale) < 0.001f) return;
+    builtScale = g_scale;
+    if (!g_dw) return;
+    auto make = [](ComPtr<IDWriteTextFormat>& out, DWRITE_FONT_WEIGHT weight,
+                   DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT par, float sizePx) {
+        out.Reset();
+        if (SUCCEEDED(g_dw->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                                             DWRITE_FONT_STRETCH_NORMAL, sizePx, L"ru-RU", &out)) && out) {
+            out->SetTextAlignment(align);
+            out->SetParagraphAlignment(par);
+            out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    };
+    const auto L = DWRITE_TEXT_ALIGNMENT_LEADING, Cn = DWRITE_TEXT_ALIGNMENT_CENTER, R = DWRITE_TEXT_ALIGNMENT_TRAILING;
+    const auto M = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
+    const auto W = DWRITE_FONT_WEIGHT_NORMAL, SB = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+    const float s = g_scale;
+    make(g_fmtTitle, SB, L, M, 27.0f * s);
+    make(g_fmtH2, SB, L, M, 15.0f * s);
+    make(g_fmtBody, W, L, M, 14.0f * s);
+    make(g_fmtBold, SB, L, M, 14.0f * s);
+    make(g_fmtSmall, W, L, M, 12.0f * s);
+    make(g_fmtSmallBold, SB, L, M, 12.5f * s);
+    make(g_fmtBodyMid, W, L, M, 14.0f * s);
+    make(g_fmtBoldMid, SB, L, M, 14.0f * s);
+    make(g_fmtSmallMid, W, L, M, 12.5f * s);
+    make(g_fmtCenter, W, Cn, M, 14.0f * s);
+    make(g_fmtBoldCenter, SB, Cn, M, 14.0f * s);
+    make(g_fmtSmallCenter, W, Cn, M, 12.5f * s);
+    make(g_fmtSmallBoldCenter, SB, Cn, M, 12.5f * s);
+    make(g_fmtRight, W, R, M, 14.0f * s);
+    make(g_fmtBoldRight, SB, R, M, 14.0f * s);
+    make(g_fmtSmallRight, W, R, M, 12.5f * s);
+}
+
+inline ID2D1SolidColorBrush* Brush(const D2D1_COLOR_F& c) {
+    if (!g_rt) return nullptr;
+    if (!g_brush) g_rt->CreateSolidColorBrush(c, &g_brush);
+    else g_brush->SetColor(c);
+    return g_brush.Get();
+}
+
+inline void FillRRect(const D2D1_RECT_F& r, float radPx, const D2D1_COLOR_F& c) {
+    if (auto* b = Brush(c)) g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, radPx, radPx), b);
+}
+// Top-flat cutout with rounded bottom corners, used by the macOS / Windows
+// notch preview cards in Settings.
+inline void FillNotchPreview(const D2D1_RECT_F& r, float radPx, const D2D1_COLOR_F& c) {
+    if (!g_d2d || !g_rt) return;
+    auto* b = Brush(c);
+    if (!b) return;
+    ComPtr<ID2D1PathGeometry> geom;
+    if (FAILED(g_d2d->CreatePathGeometry(&geom)) || !geom) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geom->Open(&sink)) || !sink) return;
+    float rr = std::min({radPx, (r.right - r.left) * 0.5f, (r.bottom - r.top) * 0.5f});
+    if (rr < 0.0f) rr = 0.0f;
+    sink->BeginFigure(D2D1::Point2F(r.left, r.top), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(r.right, r.top));
+    sink->AddLine(D2D1::Point2F(r.right, r.bottom - rr));
+    if (rr > 0.0f) {
+        sink->AddArc(D2D1::ArcSegment(
+            D2D1::Point2F(r.right - rr, r.bottom), D2D1::SizeF(rr, rr), 0.0f,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->AddLine(D2D1::Point2F(r.left + rr, r.bottom));
+        sink->AddArc(D2D1::ArcSegment(
+            D2D1::Point2F(r.left, r.bottom - rr), D2D1::SizeF(rr, rr), 0.0f,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    } else {
+        sink->AddLine(D2D1::Point2F(r.left, r.bottom));
+    }
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink->Close();
+    g_rt->FillGeometry(geom.Get(), b);
+}
+inline void StrokeRRect(const D2D1_RECT_F& r, float radPx, const D2D1_COLOR_F& c, float widthPx) {
+    if (auto* b = Brush(c)) g_rt->DrawRoundedRectangle(D2D1::RoundedRect(r, radPx, radPx), b, widthPx);
+}
+inline void FillRectC(const D2D1_RECT_F& r, const D2D1_COLOR_F& c) {
+    if (auto* b = Brush(c)) g_rt->FillRectangle(r, b);
+}
+inline void DrawLineC(D2D1_POINT_2F a, D2D1_POINT_2F b, const D2D1_COLOR_F& c, float widthPx) {
+    if (auto* br = Brush(c)) g_rt->DrawLine(a, b, br, widthPx, g_roundStroke.Get());
+}
+inline void DrawTxt(const std::wstring& s, IDWriteTextFormat* fmt, const D2D1_RECT_F& r, const D2D1_COLOR_F& c) {
+    if (s.empty() || !fmt) return;
+    if (auto* b = Brush(c)) g_rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+inline void DrawCircle(float cx, float cy, float rad, const D2D1_COLOR_F& c) {
+    if (auto* b = Brush(c)) g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), b);
+}
+inline void StrokeCircle(float cx, float cy, float rad, const D2D1_COLOR_F& c, float widthPx) {
+    if (auto* b = Brush(c)) g_rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), b, widthPx);
+}
+
+inline void DrawChevron(float cx, float cy, float half, bool up, bool down, const D2D1_COLOR_F& c, float widthPx) {
+    if (up) {
+        DrawLineC({cx - half, cy + half * 0.5f}, {cx, cy - half * 0.5f}, c, widthPx);
+        DrawLineC({cx, cy - half * 0.5f}, {cx + half, cy + half * 0.5f}, c, widthPx);
+    } else if (down) {
+        DrawLineC({cx - half, cy - half * 0.5f}, {cx, cy + half * 0.5f}, c, widthPx);
+        DrawLineC({cx, cy + half * 0.5f}, {cx + half, cy - half * 0.5f}, c, widthPx);
+    }
+}
+inline void DrawArrowLeft(float cx, float cy, float half, const D2D1_COLOR_F& c, float widthPx) {
+    DrawLineC({cx + half * 0.35f, cy - half}, {cx - half * 0.45f, cy}, c, widthPx);
+    DrawLineC({cx - half * 0.45f, cy}, {cx + half * 0.35f, cy + half}, c, widthPx);
+}
+inline void DrawArrowRight(float cx, float cy, float half, const D2D1_COLOR_F& c, float widthPx) {
+    DrawLineC({cx - half * 0.35f, cy - half}, {cx + half * 0.45f, cy}, c, widthPx);
+    DrawLineC({cx + half * 0.45f, cy}, {cx - half * 0.35f, cy + half}, c, widthPx);
+}
+
+inline void DrawCheckbox(bool checked, bool enabled, const D2D1_RECT_F& box, const D2D1_COLOR_F& accent) {
+    const float rad = box.right - box.left;
+    if (checked) {
+        D2D1_COLOR_F fill = accent;
+        if (!enabled) fill.a = 0.50f;
+        FillRRect(box, P(5.0f), fill);
+        const float x = box.left, y = box.top, w = rad;
+        D2D1_COLOR_F ink = AccentInk();
+        ink.a = enabled ? 1.0f : 0.7f;
+        const float sw = std::max(1.5f, P(2.2f));
+        DrawLineC({x + w * 0.24f, y + w * 0.52f}, {x + w * 0.43f, y + w * 0.71f}, ink, sw);
+        DrawLineC({x + w * 0.43f, y + w * 0.71f}, {x + w * 0.77f, y + w * 0.30f}, ink, sw);
+    } else {
+        FillRRect(box, P(5.0f), C(kColField));
+        StrokeRRect(box, P(5.0f), enabled ? C(kColFieldBorder) : C(kColFieldBorder, 0.6f), std::max(1.0f, P(1.2f)));
+    }
+}
+
+// ── layout ───────────────────────────────────────────────────────────────────
+inline void ComputeLayout() {
+    g_rcCardAppearance = Rc(24, 82, 444, 386);
+    g_rcCardSystem = Rc(24, 400, 444, 612);
+    g_rcCardTabs = Rc(464, 82, 876, 612);
+
+    g_rcBackdrop = Rc(258, 122, 426, 154);
+    g_rcTheme = Rc(258, 160, 426, 192);
+
+    for (int i = 0; i < kAccentCount; ++i) {
+        const float cx = SwatchCenterX(i);
+        const float cy = (i < kSwatchPerRow) ? kSwatchRow0Y : kSwatchRow1Y;
+        g_swatches[i] = Rc(cx - 10.5f, cy - 10.5f, cx + 10.5f, cy + 10.5f);
+    }
+
+    g_rcOpacity = Rc(42, 262, 426, 292);
+    for (int i = 0; i < kShapeCount; ++i) {
+        const int col = i % 2;
+        const int row = i / 2;
+        const float left = 42.0f + static_cast<float>(col) * 196.0f;
+        const float top = 326.0f + static_cast<float>(row) * 28.0f;
+        g_shapeCards[i] = Rc(left, top, left + 188.0f, top + 24.0f);
+    }
+    g_rcCityLabel = Rc(42, 438, 426, 458);
+    g_rcCity = Rc(44, 458, 424, 488);
+    g_rcVolume = Rc(42, 511, 426, 541);
+    g_rcTopmost = Rc(36, 546, 432, 576);
+    g_rcAutostart = Rc(36, 578, 432, 608);
+
+    g_rcReset = Rc(696, 548, 858, 580);
+
+    const float rowsTop = kRowsTopDip;
+    for (int i = 0; i < kRowCount; ++i) {
+        const float top = rowsTop + i * kRowHDip;
+        const float bot = top + kRowHDip;
+        const float cy = (top + bot) * 0.5f;
+        g_rows[i].row = Rc(474, top, 866, bot);
+        g_rows[i].up = Rc(792, cy - 14, 820, cy + 14);
+        g_rows[i].down = Rc(826, cy - 14, 854, cy + 14);
+    }
+
+    g_rcSave = Rc(746, 632, 876, 668);
+    g_rcClose = Rc(608, 632, 732, 668);
+
+    // Settings page tabs in the header.
+    static const float kTabW[kPageCount] = {96.0f, 82.0f, 88.0f, 92.0f, 76.0f, 82.0f};
+    float tabX = 300.0f;
+    for (int i = 0; i < kPageCount; ++i) {
+        g_pageTabs[i] = Rc(tabX, 38.0f, tabX + kTabW[i], 68.0f);
+        tabX += kTabW[i] + 6.0f;
+    }
+}
+
+// ── tab order helpers ────────────────────────────────────────────────────────
+inline void WriteVisibleOrder() {
+    std::vector<std::wstring> full = FullTabOrderFromStore();
+    int visibleIdx = 0;
+    for (std::wstring& kind : full) {
+        if (IsVisibleKind(kind) && visibleIdx < kRowCount) {
+            kind = g_rows[visibleIdx].kind;
+            ++visibleIdx;
+        }
+    }
+    std::wstring joined;
+    for (const std::wstring& k : full) {
+        if (!joined.empty()) joined += L",";
+        joined += k;
+    }
+    PushSetting(L"Modules.TabOrder", joined);
+}
+
+inline void ComputeLayoutForRowGeometryOnly();
+
+inline void MoveRow(int from, int to) {
+    if (from < 0 || from >= kRowCount || to < 0 || to >= kRowCount || from == to) return;
+    RowUi moved = g_rows[from];
+    if (from < to) {
+        for (int i = from; i < to; ++i) g_rows[i] = g_rows[i + 1];
+    } else {
+        for (int i = from; i > to; --i) g_rows[i] = g_rows[i - 1];
+    }
+    g_rows[to] = moved;
+    // Slots are fixed: only the row contents moved, so restore the geometry.
+    ComputeLayoutForRowGeometryOnly();
+    WriteVisibleOrder();
+}
+
+inline void ComputeLayoutForRowGeometryOnly() {
+    const float rowsTop = kRowsTopDip;
+    for (int i = 0; i < kRowCount; ++i) {
+        const float top = rowsTop + i * kRowHDip;
+        const float bot = top + kRowHDip;
+        const float cy = (top + bot) * 0.5f;
+        g_rows[i].row = Rc(474, top, 866, bot);
+        g_rows[i].up = Rc(792, cy - 14, 820, cy + 14);
+        g_rows[i].down = Rc(826, cy - 14, 854, cy + 14);
+    }
+}
+
+inline void ResetVisibleOrder() {
+    static const wchar_t* kDefaultVisible[kRowCount] = {L"calendar", L"weather", L"hardware", L"bluetooth",
+                                                       L"volume", L"clipboard", L"timer"};
+    for (int i = 0; i < kRowCount; ++i) g_rows[i].kind = kDefaultVisible[i];
+    ComputeLayoutForRowGeometryOnly();
+    WriteVisibleOrder();
+}
+
+// ── loading / saving UI state ────────────────────────────────────────────────
+inline int FindOption(const NamedOption* opts, int count, const std::wstring& id, int def) {
+    for (int i = 0; i < count; ++i) if (_wcsicmp(opts[i].id, id.c_str()) == 0) return i;
+    return def;
+}
+
+inline void LoadRowsFromStore() {
+    std::vector<std::wstring> visible;
+    const std::wstring raw = GetStr(L"Modules.TabOrder", L"");
+    size_t start = 0;
+    while (start <= raw.size()) {
+        const size_t comma = raw.find(L',', start);
+        std::wstring token = raw.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
+        while (!token.empty() && (token.front() == L' ' || token.front() == L'\t')) token.erase(token.begin());
+        while (!token.empty() && (token.back() == L' ' || token.back() == L'\t' || token.back() == L'\r' || token.back() == L'\n')) token.pop_back();
+        if (IsVisibleKind(token) && std::find(visible.begin(), visible.end(), token) == visible.end()) visible.push_back(token);
+        if (comma == std::wstring::npos) break;
+        start = comma + 1;
+    }
+    for (const auto& d : kTabRows) {
+        if (std::find(visible.begin(), visible.end(), std::wstring(d.kind)) == visible.end()) visible.push_back(d.kind);
+    }
+    for (int i = 0; i < kRowCount; ++i) {
+        g_rows[i].kind = visible[static_cast<size_t>(i)];
+        const TabRowDef* def = FindRowDef(g_rows[i].kind);
+        if (!def) { g_rows[i].checked = true; continue; }
+        g_rows[i].checked = def->toggleKey ? GetBool(def->toggleKey, true) : true;
+    }
+}
+
+inline bool ShapeDisabled(int index) {
+    if (index < 0 || index >= kShapeCount) return true;
+    if (!kShapes[index].topOnly) return false;  // top-edge cutouts cannot be anchored to the bottom edge
+    const std::wstring pos = GetStr(L"Appearance.Position", L"top-center");
+    return pos.rfind(L"bottom", 0) == 0;
+}
+inline int ShapeIndexFromValue(const std::wstring& value) {
+    for (int i = 0; i < kShapeCount; ++i) {
+        if (_wcsicmp(kShapes[i].id, value.c_str()) == 0) return i;
+    }
+    return 0;
+}
+inline void SelectShape(int index) {
+    if (index < 0 || index >= kShapeCount || ShapeDisabled(index)) return;
+    g_shapeIndex = index;
+    PushSetting(L"Appearance.ShapeStyle", kShapes[index].id);
+}
+
+inline void LoadUiFromStore() {
+    g_loading = true;
+    g_backdropIndex = FindOption(kBackdrops, kBackdropCount, GetStr(L"Themes.BackdropMaterial", L"blur"), 0);
+    g_themeIndex = FindOption(kBaseThemes, kThemeCount, GetStr(L"Themes.BaseTheme", L"dark"), 0);
+    UpdatePalette();
+    {
+        const std::wstring accent = GetStr(L"Themes.AccentName", L"cyan");
+        g_accentIndex = 0;
+        for (int i = 0; i < kAccentCount; ++i) if (_wcsicmp(kAccents[i].id, accent.c_str()) == 0) g_accentIndex = i;
+    }
+    {
+        const int override = GetInt(L"PillOpacityOverride", -1);
+        g_opacity = override >= 0 ? override : GetInt(L"Appearance.PillOpacity", 100);
+        g_opacity = std::clamp(g_opacity, 40, 100);
+    }
+    {
+        std::wstring shape = GetStr(L"Appearance.ShapeStyle", L"");
+        if (shape.empty()) {
+            if (GetInt(L"W11StyleOverride", -1) == 1) shape = L"w11";
+            else if (GetInt(L"NotchStyleOverride", -1) == 1) shape = L"notch";
+            else shape = L"pill";
+        }
+        g_shapeIndex = ShapeIndexFromValue(shape);
+    }
+    const int vol = GetSystemVolumePercent();
+    g_volume = vol >= 0 ? vol : 50;
+    g_topmost = GetBool(L"Appearance.AlwaysOnTop", true);
+    g_autostart = Autostart::IsEnabled();
+    g_media = GetBool(L"Modules.Media", true);
+    g_calTime = GetBool(L"Modules.CalendarShowTime", true);
+    g_city = GetStr(L"Modules.WeatherCity", L"");
+    LoadRowsFromStore();
+    if (g_edit) SetWindowTextW(g_edit, g_city.c_str());
+    g_loading = false;
+}
+
+inline void RefreshEditBrush() {
+    if (g_editBrush) { DeleteObject(g_editBrush); g_editBrush = nullptr; }
+    g_editBrush = CreateSolidBrush(ToColorRef(kColField));
+}
+
+inline void UpdateWindowChrome(HWND hwnd) {
+    BOOL dark = g_lightTheme ? FALSE : TRUE;
+    if (FAILED(DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark))))
+        DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+    const uint32_t rgb = kAccents[g_accentIndex].rgb;
+    const COLORREF accent = ToColorRef(rgb);
+    DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &accent, sizeof(accent));
+    const COLORREF caption = ToColorRef(kColBg);
+    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &caption, sizeof(caption));
+    const COLORREF text = ToColorRef(kColText);
+    DwmSetWindowAttribute(hwnd, 36 /*DWMWA_TEXT_COLOR*/, &text, sizeof(text));
+}
+
+// Re-reads the visual theme/accent keys broadcast by the island's context menu
+// while this window is open.
+inline void ApplyExternalSetting(const std::wstring& key, const std::wstring& value) {
+    if (key == L"Themes.BaseTheme") {
+        g_themeIndex = FindOption(kBaseThemes, kThemeCount, value, g_themeIndex);
+        UpdatePalette();
+        if (g_wnd) {
+            RefreshEditBrush();
+            UpdateWindowChrome(g_wnd);
+            InvalidateRect(g_wnd, nullptr, FALSE);
+        }
+    } else if (key == L"Themes.AccentName") {
+        for (int i = 0; i < kAccentCount; ++i) {
+            if (_wcsicmp(kAccents[i].id, value.c_str()) == 0) { g_accentIndex = i; break; }
+        }
+        if (g_wnd) {
+            UpdateWindowChrome(g_wnd);
+            InvalidateRect(g_wnd, nullptr, FALSE);
+        }
+    } else if (key == L"Appearance.ShapeStyle") {
+        g_shapeIndex = ShapeIndexFromValue(value);
+        if (g_wnd) InvalidateRect(g_wnd, nullptr, FALSE);
+    }
+}
+
+// ── actions ──────────────────────────────────────────────────────────────────
+inline void ApplyCityFromEdit() {
+    if (!g_edit) return;
+    wchar_t buf[192] = {};
+    GetWindowTextW(g_edit, buf, ARRAYSIZE(buf));
+    std::wstring city(buf);
+    while (!city.empty() && (city.front() == L' ' || city.front() == L'\t')) city.erase(city.begin());
+    while (!city.empty() && (city.back() == L' ' || city.back() == L'\t' || city.back() == L'\r' || city.back() == L'\n')) city.pop_back();
+    if (city != g_city) {
+        g_city = city;
+        PushSetting(L"Modules.WeatherCity", g_city);
+    }
+}
+
+inline void SaveAll() {
+    ApplyCityFromEdit();
+    Autostart::SetEnabled(g_autostart);
+    WhCompat::Save();
+    g_snapshot = SnapshotStore();
+    g_dirty = false;
+    // Other monitors keep their own in-memory copy: reload the file everywhere.
+    BroadcastReloadToOverlays();
+    g_savedFlashUntil = GetTickCount64() + 2600;
+    if (g_wnd) {
+        SetTimer(g_wnd, 1, 2700, nullptr);
+        InvalidateRect(g_wnd, nullptr, FALSE);
+    }
+}
+
+inline void DiscardChanges() {
+    if (g_dirty) {
+        RestoreStore(g_snapshot);
+        g_dirty = false;
+        if (g_applyFn) g_applyFn();
+        // Other instances previewed the unsaved values too: pull them back to disk.
+        BroadcastReloadToOverlays();
+    }
+}
+
+inline void CloseAndDiscard() {
+    DiscardChanges();
+    if (g_wnd) DestroyWindow(g_wnd);
+}
+
+inline void ToggleRow(int i) {
+    if (i < 0 || i >= kRowCount) return;
+    const TabRowDef* def = FindRowDef(g_rows[i].kind);
+    if (!def || !def->toggleKey) return;  // Calendar is always shown
+    g_rows[i].checked = !g_rows[i].checked;
+    PushSetting(def->toggleKey, g_rows[i].checked ? L"1" : L"0");
+}
+
+inline void ChangeBackdrop(int delta) {
+    g_backdropIndex = (g_backdropIndex + delta + kBackdropCount) % kBackdropCount;
+    PushSetting(L"Themes.BackdropMaterial", kBackdrops[g_backdropIndex].id);
+}
+inline void SetThemeIndex(int idx) {
+    if (idx < 0 || idx >= kThemeCount) return;
+    g_themeIndex = idx;
+    UpdatePalette();
+    PushSetting(L"Themes.BaseTheme", kBaseThemes[g_themeIndex].id);
+    if (g_wnd) {
+        RefreshEditBrush();
+        UpdateWindowChrome(g_wnd);
+        InvalidateRect(g_wnd, nullptr, FALSE);
+    }
+}
+inline void ChangeTheme(int delta) {
+    SetThemeIndex((g_themeIndex + delta + kThemeCount) % kThemeCount);
+}
+inline void SelectAccent(int index) {
+    if (index < 0 || index >= kAccentCount) return;
+    g_accentIndex = index;
+    PushSetting(L"Themes.AccentName", kAccents[g_accentIndex].id);
+    if (g_wnd) {
+        UpdateWindowChrome(g_wnd);
+        InvalidateRect(g_wnd, nullptr, FALSE);
+    }
+}
+
+inline int DropdownCount() {
+    if (g_dropOpen == DropKind::Backdrop) return kBackdropCount;
+    if (g_dropOpen == DropKind::Theme) return kThemeCount;
+    return 0;
+}
+inline const NamedOption* DropdownOptions() {
+    return g_dropOpen == DropKind::Backdrop ? kBackdrops : kBaseThemes;
+}
+inline int DropdownSelected() {
+    return g_dropOpen == DropKind::Backdrop ? g_backdropIndex : g_themeIndex;
+}
+inline bool DropdownListRect(D2D1_RECT_F* out) {
+    if (g_dropOpen == DropKind::None || !out) return false;
+    const D2D1_RECT_F& field = (g_dropOpen == DropKind::Backdrop) ? g_rcBackdrop : g_rcTheme;
+    const float pad = P(4.0f), itemH = P(30.0f);
+    *out = D2D1::RectF(field.left, field.bottom + P(4.0f), field.right,
+                       field.bottom + P(4.0f) + pad * 2.0f + itemH * DropdownCount());
+    return true;
+}
+inline int DropdownItemAt(int x, int y) {
+    D2D1_RECT_F list;
+    if (!DropdownListRect(&list)) return -1;
+    if (x < list.left || x > list.right || y < list.top || y > list.bottom) return -1;
+    const float pad = P(4.0f), itemH = P(30.0f);
+    const int idx = static_cast<int>((y - list.top - pad) / itemH);
+    if (idx < 0 || idx >= DropdownCount()) return -1;
+    return idx;
+}
+inline void CloseDropdown() {
+    g_dropOpen = DropKind::None;
+    g_hot = 0;
+}
+inline void ChooseDropdownItem(int idx) {
+    if (g_dropOpen == DropKind::Backdrop) {
+        if (idx >= 0 && idx < kBackdropCount && idx != g_backdropIndex) {
+            g_backdropIndex = idx;
+            PushSetting(L"Themes.BackdropMaterial", kBackdrops[g_backdropIndex].id);
+        }
+    } else if (g_dropOpen == DropKind::Theme) {
+        if (idx >= 0 && idx < kThemeCount && idx != g_themeIndex) {
+            SetThemeIndex(idx);
+        }
+    }
+    CloseDropdown();
+}
+
+inline void UpdateSliderFromX(int id, int x, bool final) {
+    const D2D1_RECT_F& r = (id == ID_OPACITY) ? g_rcOpacity : g_rcVolume;
+    const float t = std::clamp((x - r.left) / std::max(1.0f, r.right - r.left), 0.0f, 1.0f);
+    const int minValue = (id == ID_OPACITY) ? 40 : 0;
+    const int v = std::clamp(static_cast<int>(std::lround(minValue + t * (100 - minValue))), minValue, 100);
+    if (id == ID_OPACITY) {
+        if (v != g_opacity) {
+            g_opacity = v;
+            bool changed = SetAndBroadcast(L"Appearance.PillOpacity", std::to_wstring(g_opacity));
+            // An explicit slider value replaces the quick right-click preset.
+            changed |= SetAndBroadcast(L"PillOpacityOverride", L"-1");
+            if (changed) ApplyThrottled();
+        }
+        if (final) ApplyLive();
+    } else {
+        if (v != g_volume) {
+            g_volume = v;
+            static ULONGLONG last = 0;
+            const ULONGLONG now = GetTickCount64();
+            if (final || now - last >= 40) {
+                last = now;
+                SetSystemVolumePercent(g_volume);
+            }
+        }
+        if (final) SetSystemVolumePercent(g_volume);
+    }
+}
+
+// ── hit testing ──────────────────────────────────────────────────────────────
+inline int HitTest(int x, int y) {
+    if (g_dropOpen != DropKind::None) {
+        const int idx = DropdownItemAt(x, y);
+        return idx >= 0 ? ID_DROPDOWN_ITEM_BASE + idx : ID_NONE;
+    }
+    for (int i = 0; i < kPageCount; ++i) {
+        if (InRect(g_pageTabs[i], x, y)) return PageTabId(i);
+    }
+    // Footer buttons work on every page.
+    if (InRect(g_rcSave, x, y)) return ID_SAVE;
+    if (InRect(g_rcClose, x, y)) return ID_CLOSE;
+    if (g_page != 0) {
+        BuildPageRows();
+        for (int i = 0; i < static_cast<int>(g_pageRows.size()); ++i) {
+            const PageRow& r = g_pageRows[static_cast<size_t>(i)];
+            if (!InRect(r.rect, x, y)) continue;
+            if (r.type == PageRowType::Number) {
+                if (InRect(r.minusRect, x, y)) return GenericRowId(i, 1);
+                if (InRect(r.plusRect, x, y)) return GenericRowId(i, 2);
+                return ID_NONE;
+            }
+            if (r.type == PageRowType::Edit) return ID_NONE;  // handled by the native edit control
+            if (r.type == PageRowType::Info) return ID_NONE;
+            return GenericRowId(i, 0);
+        }
+        return ID_NONE;
+    }
+    if (InRect(g_rcSave, x, y)) return ID_SAVE;
+    if (InRect(g_rcClose, x, y)) return ID_CLOSE;
+    if (InRect(g_rcBackdrop, x, y)) return ID_BACKDROP_FIELD;
+    if (InRect(g_rcTheme, x, y)) return ID_THEME_FIELD;
+    for (int i = 0; i < kAccentCount; ++i) {
+        if (InRect(g_swatches[i], x, y)) return ID_SWATCH_BASE + i;
+    }
+    if (InRect(g_rcOpacity, x, y)) return ID_OPACITY;
+    for (int i = 0; i < kShapeCount; ++i) {
+        if (InRect(g_shapeCards[i], x, y)) return ShapeDisabled(i) ? ID_NONE : ID_SHAPE_BASE + i;
+    }
+    if (InRect(g_rcVolume, x, y)) return ID_VOLUME;
+    if (InRect(g_rcTopmost, x, y)) return ID_TOPMOST;
+    if (InRect(g_rcAutostart, x, y)) return ID_AUTOSTART;
+    if (InRect(g_rcReset, x, y)) return ID_RESET;
+    for (int i = 0; i < kRowCount; ++i) {
+        if (!InRect(g_rows[i].row, x, y)) continue;
+        if (InRect(g_rows[i].up, x, y)) return RowId(i, 2);
+        if (InRect(g_rows[i].down, x, y)) return RowId(i, 3);
+        return RowId(i, 0);
+    }
+    return ID_NONE;
+}
+
+inline void HandleClick(int id, int x, int y) {
+    if (g_dropOpen != DropKind::None) {
+        if (id >= ID_DROPDOWN_ITEM_BASE && id < ID_DROPDOWN_ITEM_BASE + DropdownCount()) {
+            ChooseDropdownItem(id - ID_DROPDOWN_ITEM_BASE);
+        } else {
+            CloseDropdown();
+        }
+        return;
+    }
+    if (id >= 400 && id < 400 + kPageCount) {
+        g_page = id - 400;
+        CloseDropdown();
+        g_hot = 0;
+        BuildPageRows();
+        return;
+    }
+    if (id >= 500) {
+        HandleGenericClick((id - 500) / 10, (id - 500) % 10);
+        return;
+    }
+    if (id == ID_SAVE) { SaveAll(); return; }
+    if (id == ID_CLOSE) { CloseAndDiscard(); return; }
+    if (id == ID_BACKDROP_FIELD) {
+        g_dropOpen = (g_dropOpen == DropKind::Backdrop) ? DropKind::None : DropKind::Backdrop;
+        g_hot = 0;
+        return;
+    }
+    if (id == ID_THEME_FIELD) {
+        g_dropOpen = (g_dropOpen == DropKind::Theme) ? DropKind::None : DropKind::Theme;
+        g_hot = 0;
+        return;
+    }
+    if (id >= ID_SWATCH_BASE && id < ID_SWATCH_BASE + kAccentCount) { SelectAccent(id - ID_SWATCH_BASE); return; }
+    if (id >= ID_SHAPE_BASE && id < ID_SHAPE_BASE + kShapeCount) { SelectShape(id - ID_SHAPE_BASE); return; }
+    if (id == ID_OPACITY || id == ID_VOLUME) {
+        g_activeSlider = id;
+        SetCapture(g_wnd);
+        UpdateSliderFromX(id, x, false);
+        return;
+    }
+    if (id == ID_TOPMOST) {
+        g_topmost = !g_topmost;
+        PushSetting(L"Appearance.AlwaysOnTop", g_topmost ? L"1" : L"0");
+        return;
+    }
+    if (id == ID_AUTOSTART) { g_autostart = !g_autostart; g_dirty = true; return; }
+    if (id == ID_RESET) { ResetVisibleOrder(); return; }
+    if (id >= ID_ROW_BASE) {
+        const int row = (id - ID_ROW_BASE) / 10;
+        const int sub = (id - ID_ROW_BASE) % 10;
+        if (row < 0 || row >= kRowCount) return;
+        if (sub == 2) { MoveRow(row, row - 1); return; }
+        if (sub == 3) { MoveRow(row, row + 1); return; }
+        if (sub == 0) {
+            g_dragRow = row;
+            g_dragStart = {x, y};
+            g_dragMoved = false;
+            SetCapture(g_wnd);
+        }
+    }
+}
+
+// ── editing the city box ─────────────────────────────────────────────────────
+inline void UpdateEditGeometry(HWND hwnd) {
+    const int dpi = static_cast<int>(std::lround(96.0f * g_scale));
+    HFONT f = CreateFontW(-MulDiv(11, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                          L"Segoe UI");
+    if (f) {
+        if (g_editFont) DeleteObject(g_editFont);
+        g_editFont = f;
+        if (g_edit) SendMessageW(g_edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_editFont), TRUE);
+        if (g_edit2) SendMessageW(g_edit2, WM_SETFONT, reinterpret_cast<WPARAM>(g_editFont), TRUE);
+    }
+    if (g_edit) {
+        if (g_page == 0) {
+            const int x = static_cast<int>(std::lround(g_rcCity.left + P(1.5f)));
+            const int y = static_cast<int>(std::lround(g_rcCity.top + P(1.5f)));
+            const int w = static_cast<int>(std::lround(g_rcCity.right - g_rcCity.left - P(3.0f)));
+            const int h = static_cast<int>(std::lround(g_rcCity.bottom - g_rcCity.top - P(3.0f)));
+            MoveWindow(g_edit, x, y, std::max(10, w), std::max(10, h), TRUE);
+            ShowWindow(g_edit, SW_SHOW);
+        } else {
+            ShowWindow(g_edit, SW_HIDE);
+        }
+    }
+    if (g_edit2) {
+        if (g_page == 4 && g_genericEditActive) {
+            const int x = static_cast<int>(std::lround(g_genericEditRect.left + P(2.0f)));
+            const int y = static_cast<int>(std::lround(g_genericEditRect.top + P(1.5f)));
+            const int w = static_cast<int>(std::lround(g_genericEditRect.right - g_genericEditRect.left - P(4.0f)));
+            const int h = static_cast<int>(std::lround(g_genericEditRect.bottom - g_genericEditRect.top - P(3.0f)));
+            MoveWindow(g_edit2, x, y, std::max(10, w), std::max(10, h), TRUE);
+            ShowWindow(g_edit2, SW_SHOW);
+        } else {
+            ShowWindow(g_edit2, SW_HIDE);
+        }
+    }
+    (void)hwnd;
+}
+
+inline LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN) {
+                if (g_wnd) SetFocus(g_wnd);
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                SetWindowTextW(hwnd, g_city.c_str());
+                if (g_wnd) SetFocus(g_wnd);
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+            if (wParam == VK_RETURN || wParam == 27) return 0;
+            break;
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, EditSubclassProc, 1);
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+inline LRESULT CALLBACK Edit2SubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN) {
+                if (g_wnd) SetFocus(g_wnd);
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                SetWindowTextW(hwnd, GetStr(L"Modules.ClipboardExcludedApps", L"").c_str());
+                if (g_wnd) SetFocus(g_wnd);
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+            if (wParam == VK_RETURN || wParam == 27) return 0;
+            break;
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, Edit2SubclassProc, 2);
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+// ── painting ─────────────────────────────────────────────────────────────────
+inline void DrawSlider(const D2D1_RECT_F& hit, int value, int id, int minValue) {
+    const float cx0 = hit.left, cx1 = hit.right;
+    const float cy = (hit.top + hit.bottom) * 0.5f;
+    const float range = static_cast<float>(std::max(1, 100 - minValue));
+    const float frac = std::clamp((value - minValue) / range, 0.0f, 1.0f);
+    const float trackHalf = P(2.0f);
+    const D2D1_RECT_F track = D2D1::RectF(cx0, cy - trackHalf, cx1, cy + trackHalf);
+    FillRRect(track, trackHalf, C(kColFieldBorder));
+    if (frac > 0.0f) {
+        FillRRect(D2D1::RectF(cx0, cy - trackHalf, cx0 + (cx1 - cx0) * frac, cy + trackHalf), trackHalf, AccentColor());
+    }
+    const float knobX = cx0 + (cx1 - cx0) * frac;
+    const bool hot = (g_hot == id) || (g_activeSlider == id);
+    const float r = P(hot ? 9.5f : 8.5f);
+    DrawCircle(knobX, cy, r, AccentColor());
+    DrawCircle(knobX, cy, P(3.2f), C(kColBg));
+    if (g_activeSlider == id || g_hot == id) StrokeCircle(knobX, cy, r + P(3.5f), C(kAccents[g_accentIndex].rgb, 0.25f), P(1.5f));
+}
+
+inline void DrawSelectorField(const D2D1_RECT_F& field, const std::wstring& value, bool open, bool hot) {
+    const bool active = open || hot;
+    FillRRect(field, P(9.0f), active ? C(kColFieldHover) : C(kColField));
+    StrokeRRect(field, P(9.0f), active ? AccentColor() : C(kColFieldBorder), std::max(1.0f, P(active ? 1.4f : 1.0f)));
+    DrawTxt(value, g_fmtBoldCenter.Get(),
+            D2D1::RectF(field.left + P(12), field.top, field.right - P(30), field.bottom), C(kColText));
+    const float cx = field.right - P(18.0f);
+    const float cy = (field.top + field.bottom) * 0.5f;
+    DrawChevron(cx, cy, P(4.5f), open, !open, active ? AccentColor() : C(kColMuted), std::max(1.5f, P(1.8f)));
+}
+
+// Option list drawn on top of the window while a selector is open.
+inline void DrawDropdownList() {
+    D2D1_RECT_F list;
+    if (!DropdownListRect(&list)) return;
+    const int count = DropdownCount();
+    const NamedOption* opts = DropdownOptions();
+    if (!opts || count <= 0) return;
+    const float pad = P(4.0f), itemH = P(30.0f);
+    const D2D1_RECT_F shadow = D2D1::RectF(list.left, list.top + P(4.0f), list.right, list.bottom + P(4.0f));
+    FillRRect(shadow, P(10.0f), C(0x000000, g_lightTheme ? 0.22f : 0.45f));
+    FillRRect(list, P(10.0f), C(kColPopup));
+    StrokeRRect(list, P(10.0f), C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+    const int current = DropdownSelected();
+    const D2D1_COLOR_F accent = AccentColor();
+    for (int i = 0; i < count; ++i) {
+        const D2D1_RECT_F item = D2D1::RectF(list.left + pad, list.top + pad + i * itemH,
+                                             list.right - pad, list.top + pad + (i + 1) * itemH);
+        const bool selected = (i == current);
+        const bool hot = (g_hot == ID_DROPDOWN_ITEM_BASE + i);
+        if (hot) FillRRect(item, P(7.0f), C(kColFieldHover));
+        else if (selected) FillRRect(item, P(7.0f), C(kAccents[g_accentIndex].rgb, 0.15f));
+        DrawTxt(opts[i].label, g_fmtBodyMid.Get(),
+                D2D1::RectF(item.left + P(12.0f), item.top, item.right - P(30.0f), item.bottom),
+                selected ? accent : C(kColText));
+        if (selected) {
+            const float cx = item.right - P(18.0f), cy = (item.top + item.bottom) * 0.5f;
+            const float sw = std::max(1.6f, P(2.0f));
+            DrawLineC({cx - P(4.5f), cy + P(0.3f)}, {cx - P(1.2f), cy + P(3.6f)}, accent, sw);
+            DrawLineC({cx - P(1.2f), cy + P(3.6f)}, {cx + P(5.2f), cy - P(3.6f)}, accent, sw);
+        }
+    }
+}
+
+inline void DrawPageTabs(const D2D1_COLOR_F& accent) {
+    static const wchar_t* kLabels[kPageCount] = {L"Основное", L"Модули", L"Монитор", L"Bluetooth", L"Буфер", L"Таймер"};
+    for (int i = 0; i < kPageCount; ++i) {
+        const D2D1_RECT_F& r = g_pageTabs[i];
+        const bool active = (i == g_page);
+        const bool hot = (g_hot == PageTabId(i));
+        D2D1_COLOR_F fill = active ? accent : C(hot ? kColFieldHover : kColField);
+        FillRRect(r, P(9.0f), fill);
+        if (!active) StrokeRRect(r, P(9.0f), hot ? accent : C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+        DrawTxt(kLabels[i], g_fmtSmallBoldCenter.Get(),
+                D2D1::RectF(r.left, r.top, r.right, r.bottom), active ? AccentInk() : C(hot ? kColText : kColMuted));
+    }
+}
+
+inline void DrawGenericPage(const D2D1_COLOR_F& accent) {
+    for (int i = 0; i < static_cast<int>(g_pageRows.size()); ++i) {
+        const PageRow& r = g_pageRows[static_cast<size_t>(i)];
+        if (r.type == PageRowType::Info) {
+            // Info notes: muted text, up to two lines split at '\n'.
+            std::wstring first = r.label, second;
+            const size_t nl = r.label.find(L'\n');
+            if (nl != std::wstring::npos) {
+                first = r.label.substr(0, nl);
+                second = r.label.substr(nl + 1);
+            }
+            const float lineH = P(19.0f);
+            const float totalH = second.empty() ? lineH : lineH * 2.0f;
+            const float top = (r.rect.top + r.rect.bottom) * 0.5f - totalH * 0.5f;
+            DrawTxt(first, g_fmtSmallMid.Get(),
+                    D2D1::RectF(r.rect.left + P(12.0f), top, r.rect.right - P(12.0f), top + lineH), C(kColMuted));
+            if (!second.empty()) {
+                DrawTxt(second, g_fmtSmallMid.Get(),
+                        D2D1::RectF(r.rect.left + P(12.0f), top + lineH, r.rect.right - P(12.0f), top + lineH * 2.0f), C(kColMuted));
+            }
+            continue;
+        }
+        const bool sectionHot = g_hot == GenericRowId(i, 0);
+        FillRRect(r.rect, P(10.0f), C(kColCard));
+        StrokeRRect(r.rect, P(10.0f), sectionHot ? C(kColFieldBorder) : C(kColCardBorder), std::max(1.0f, P(1.0f)));
+        const float labelRight = r.rect.left + P(410.0f);
+        if (r.type != PageRowType::Button) {
+            DrawTxt(r.label, g_fmtBodyMid.Get(),
+                    D2D1::RectF(r.rect.left + P(16.0f), r.rect.top, labelRight, r.rect.bottom), C(kColText));
+        }
+
+        if (r.type == PageRowType::Toggle) {
+            DrawCheckbox(r.checked, true, r.cbRect, accent);
+        } else if (r.type == PageRowType::Choice) {
+            const D2D1_RECT_F box = D2D1::RectF(r.rect.right - P(330.0f), r.rect.top + P(4.0f), r.rect.right - P(12.0f), r.rect.bottom - P(4.0f));
+            const bool hot = sectionHot;
+            FillRRect(box, P(8.0f), C(hot ? kColFieldHover : kColField));
+            StrokeRRect(box, P(8.0f), hot ? accent : C(kColFieldBorder), std::max(1.0f, P(hot ? 1.4f : 1.0f)));
+            DrawTxt(r.value, g_fmtBodyMid.Get(),
+                    D2D1::RectF(box.left + P(12.0f), box.top, box.right - P(26.0f), box.bottom), C(kColText));
+            DrawChevron(box.right - P(16.0f), (box.top + box.bottom) * 0.5f, P(4.0f), false, true,
+                        hot ? accent : C(kColMuted), std::max(1.4f, P(1.7f)));
+        } else if (r.type == PageRowType::Number) {
+            const bool plusHot = g_hot == GenericRowId(i, 2);
+            const bool minusHot = g_hot == GenericRowId(i, 1);
+            FillRRect(r.minusRect, P(8.0f), C(minusHot ? kColFieldHover : kColField));
+            StrokeRRect(r.minusRect, P(8.0f), minusHot ? accent : C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+            FillRRect(r.plusRect, P(8.0f), C(plusHot ? kColFieldHover : kColField));
+            StrokeRRect(r.plusRect, P(8.0f), plusHot ? accent : C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+            DrawTxt(L"−", g_fmtBoldCenter.Get(), r.minusRect, minusHot ? accent : C(kColText));
+            DrawTxt(L"+", g_fmtBoldCenter.Get(), r.plusRect, plusHot ? accent : C(kColText));
+            DrawTxt(r.value, g_fmtBoldRight.Get(),
+                    D2D1::RectF(r.minusRect.left - P(130.0f), r.rect.top, r.minusRect.left - P(8.0f), r.rect.bottom), accent);
+        } else if (r.type == PageRowType::Button) {
+            const D2D1_RECT_F btn = D2D1::RectF(r.rect.right - P(250.0f), r.rect.top + P(3.0f), r.rect.right - P(12.0f), r.rect.bottom - P(3.0f));
+            D2D1_COLOR_F fill = r.danger ? C(kColDanger) : accent;
+            if (sectionHot) fill = D2D1::ColorF(std::min(1.0f, fill.r + .10f), std::min(1.0f, fill.g + .10f), std::min(1.0f, fill.b + .10f), 1.0f);
+            FillRRect(btn, P(9.0f), fill);
+            DrawTxt(r.label, g_fmtBoldCenter.Get(), btn, r.danger ? C(0xFFFFFF) : AccentInk());
+        } else if (r.type == PageRowType::Edit) {
+            FillRRect(r.editRect, P(8.0f), C(kColField));
+            StrokeRRect(r.editRect, P(8.0f), C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+        }
+    }
+}
+
+inline void DrawCard(const D2D1_RECT_F& r) {
+    FillRRect(r, P(14.0f), C(kColCard));
+    StrokeRRect(r, P(14.0f), C(kColCardBorder), std::max(1.0f, P(1.0f)));
+}
+
+inline void Paint(HWND hwnd) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    if (!g_d2d || !g_dw) { EndPaint(hwnd, &ps); return; }
+
+    RECT cr{};
+    GetClientRect(hwnd, &cr);
+    const UINT cw = static_cast<UINT>(std::max<LONG>(1, cr.right - cr.left));
+    const UINT ch = static_cast<UINT>(std::max<LONG>(1, cr.bottom - cr.top));
+    if (!g_rt) {
+        const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            96.0f, 96.0f, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
+        g_d2d->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(cw, ch)), &g_rt);
+        g_brush.Reset();
+    } else {
+        D2D1_SIZE_U cur = g_rt->GetPixelSize();
+        if (cur.width != cw || cur.height != ch) g_rt->Resize(D2D1::SizeU(cw, ch));
+    }
+    if (!g_rt) { EndPaint(hwnd, &ps); return; }
+
+    const UINT dpi = GetDpiForWindow(hwnd);
+    g_scale = dpi > 0 ? dpi / 96.0f : 1.0f;
+    UpdatePalette();
+    ComputeLayout();
+    ComputeLayoutForRowGeometryOnly();
+    BuildPageRows();
+    UpdateEditGeometry(hwnd);
+    EnsureFormats();
+
+    g_rt->BeginDraw();
+    g_rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    g_rt->Clear(C(kColBg));
+
+    const D2D1_COLOR_F accent = AccentColor();
+    const float W = static_cast<float>(cw), H = static_cast<float>(ch);
+
+    // Accent outline around the whole window (plus the DWM border colour).
+    {
+        const D2D1_RECT_F edge = D2D1::RectF(P(1.5f), P(1.5f), W - P(1.5f), H - P(1.5f));
+        StrokeRRect(edge, P(8.0f), accent, P(2.0f));
+    }
+
+    // Header
+    DrawTxt(L"DeskPulse", g_fmtTitle.Get(), Rc(24, 12, 300, 44), C(kColText));
+    DrawTxt(L"Настройки", g_fmtSmall.Get(), Rc(24, 46, 300, 66), C(kColMuted));
+    DrawPageTabs(accent);
+
+    if (g_page == 0) {
+    // ── Appearance card ─────────────────────────────────────────────────────
+    DrawCard(g_rcCardAppearance);
+    {
+        const float lx = 42.0f;
+        DrawTxt(L"Оформление", g_fmtH2.Get(), Rc(lx, 94, 420, 116), C(kColText));
+        DrawTxt(L"Фон", g_fmtBodyMid.Get(), Rc(lx, 122, 250, 154), C(kColMuted));
+        DrawSelectorField(g_rcBackdrop, kBackdrops[g_backdropIndex].label,
+                          g_dropOpen == DropKind::Backdrop, g_hot == ID_BACKDROP_FIELD);
+        DrawTxt(L"Тема", g_fmtBodyMid.Get(), Rc(lx, 160, 250, 192), C(kColMuted));
+        DrawSelectorField(g_rcTheme, kBaseThemes[g_themeIndex].label,
+                          g_dropOpen == DropKind::Theme, g_hot == ID_THEME_FIELD);
+        DrawTxt(L"Цвет", g_fmtBodyMid.Get(), Rc(lx, 198, 200, 222), C(kColMuted));
+
+        for (int i = 0; i < kAccentCount; ++i) {
+            const float cx = (g_swatches[i].left + g_swatches[i].right) * 0.5f;
+            const float cy = (g_swatches[i].top + g_swatches[i].bottom) * 0.5f;
+            const bool selected = (i == g_accentIndex);
+            const bool hot = (g_hot == ID_SWATCH_BASE + i);
+            if (selected) StrokeCircle(cx, cy, P(9.5f), C(kAccents[i].rgb), std::max(1.5f, P(1.8f)));
+            else if (hot) StrokeCircle(cx, cy, P(9.5f), C(kAccents[i].rgb, 0.55f), std::max(1.2f, P(1.4f)));
+            DrawCircle(cx, cy, hot || selected ? P(7.2f) : P(6.6f), C(kAccents[i].rgb));
+            if (selected) {
+                const D2D1_COLOR_F ink = AccentInk();
+                DrawLineC({cx - P(3.0f), cy + P(0.2f)}, {cx - P(0.8f), cy + P(2.4f)}, ink, std::max(1.3f, P(1.7f)));
+                DrawLineC({cx - P(0.8f), cy + P(2.4f)}, {cx + P(3.4f), cy - P(2.4f)}, ink, std::max(1.3f, P(1.7f)));
+            }
+        }
+
+        DrawTxt(L"Прозрачность", g_fmtBodyMid.Get(), Rc(lx, 240, 300, 262), C(kColMuted));
+        DrawTxt(std::to_wstring(g_opacity) + L"%", g_fmtBoldRight.Get(), Rc(320, 240, 426, 262), accent);
+        DrawSlider(g_rcOpacity, g_opacity, ID_OPACITY, 40);
+
+        // Стиль острова: the same styles as the right-click menu, with mini previews.
+        FillRectC(Rc(lx, 298, 426, 299), C(kColCardBorder));
+        DrawTxt(L"Стиль острова", g_fmtH2.Get(), Rc(lx, 302, 420, 324), C(kColText));
+        for (int i = 0; i < kShapeCount; ++i) {
+            const D2D1_RECT_F& card = g_shapeCards[i];
+            const bool disabled = ShapeDisabled(i);
+            const bool selected = (g_shapeIndex == i) && !disabled;
+            const bool hot = (g_hot == ID_SHAPE_BASE + i) && !disabled;
+            const float a = disabled ? 0.42f : 1.0f;
+            FillRRect(card, P(7.0f), selected ? C(kAccents[g_accentIndex].rgb, 0.16f)
+                                              : C(hot ? kColFieldHover : kColField, a));
+            StrokeRRect(card, P(7.0f), selected ? accent : (hot ? D2D1::ColorF(accent.r, accent.g, accent.b, 0.7f) : C(kColFieldBorder, a)),
+                        std::max(1.0f, P(selected ? 1.8f : 1.0f)));
+            const D2D1_RECT_F prev = D2D1::RectF(card.left + P(6.0f), card.top + P(4.0f),
+                                                 card.left + P(38.0f), card.bottom - P(4.0f));
+            FillRRect(prev, P(4.0f), C(kColFieldHover, a));
+            const float pcx = (prev.left + prev.right) * 0.5f;
+            const float pcy = (prev.top + prev.bottom) * 0.5f;
+            const D2D1_COLOR_F sil = C(kColText, disabled ? 0.5f : 0.92f);
+            if (i == 0) {
+                FillRRect(D2D1::RectF(pcx - P(11.0f), pcy - P(4.5f), pcx + P(11.0f), pcy + P(4.5f)), P(4.5f), sil);
+            } else if (i == 1) {
+                const D2D1_RECT_F b = D2D1::RectF(pcx - P(11.0f), pcy - P(6.5f), pcx + P(11.0f), pcy + P(6.5f));
+                FillRRect(b, P(2.5f), sil);
+                FillRRect(D2D1::RectF(pcx - P(7.0f), pcy - P(1.5f), pcx - P(1.5f), pcy + P(2.0f)), P(0.8f), C(kColFieldHover, a));
+                FillRRect(D2D1::RectF(pcx + P(1.5f), pcy - P(1.5f), pcx + P(7.0f), pcy + P(2.0f)), P(0.8f), C(kColFieldHover, a));
+            } else {
+                // Top-flat cutout preview: macOS has strong bottom rounding,
+                // Windows uses the same small radius as the Windows 11 panel.
+                FillNotchPreview(D2D1::RectF(pcx - P(12.0f), prev.top - P(1.0f), pcx + P(12.0f), prev.top + P(10.0f)),
+                                 i == 2 ? P(5.0f) : P(1.6f), sil);
+            }
+            const std::wstring label = disabled
+                ? (std::wstring(kShapes[i].line1) + L" · недоступно")
+                : (std::wstring(kShapes[i].line1) + L" " + kShapes[i].line2);
+            DrawTxt(label, g_fmtSmallBold.Get(),
+                    D2D1::RectF(card.left + P(44.0f), card.top, card.right - P(6.0f), card.bottom),
+                    C(kColText, a));
+        }
+    }
+
+    // ── System card ─────────────────────────────────────────────────────────
+    DrawCard(g_rcCardSystem);
+    {
+        const float lx = 42.0f;
+        DrawTxt(L"Система", g_fmtH2.Get(), Rc(lx, 410, 420, 432), C(kColText));
+        DrawTxt(L"Город (погода)", g_fmtBodyMid.Get(), Rc(lx, 438, 420, 458), C(kColMuted));
+
+        // Field backing for the native edit box.
+        const bool editFocused = g_edit && GetFocus() == g_edit;
+        FillRRect(g_rcCity, P(9.0f), C(kColField));
+        StrokeRRect(g_rcCity, P(9.0f), editFocused ? accent : C(kColFieldBorder), editFocused ? P(1.6f) : std::max(1.0f, P(1.0f)));
+
+        DrawTxt(L"Громкость системы", g_fmtBodyMid.Get(), Rc(lx, 492, 320, 514), C(kColMuted));
+        DrawTxt(std::to_wstring(g_volume) + L"%", g_fmtBoldRight.Get(), Rc(320, 492, 426, 514), accent);
+        DrawSlider(g_rcVolume, g_volume, ID_VOLUME, 0);
+
+        // Topmost
+        if (g_hot == ID_TOPMOST) FillRRect(g_rcTopmost, P(8.0f), C(kColField, 0.45f));
+        DrawCheckbox(g_topmost, true, D2D1::RectF(g_rcTopmost.left + P(8), g_rcTopmost.top + P(5), g_rcTopmost.left + P(28), g_rcTopmost.top + P(25)), accent);
+        DrawTxt(L"Поверх всех окон", g_fmtBodyMid.Get(), Rc(72, 546, 424, 576), C(kColText));
+
+        // Autostart
+        if (g_hot == ID_AUTOSTART) FillRRect(g_rcAutostart, P(8.0f), C(kColField, 0.45f));
+        DrawCheckbox(g_autostart, true, D2D1::RectF(g_rcAutostart.left + P(8), g_rcAutostart.top + P(5), g_rcAutostart.left + P(28), g_rcAutostart.top + P(25)), accent);
+        DrawTxt(L"Запускать с Windows", g_fmtBodyMid.Get(), Rc(72, 578, 424, 608), C(kColText));
+    }
+
+    // ── Tabs card ───────────────────────────────────────────────────────────
+    DrawCard(g_rcCardTabs);
+    {
+        DrawTxt(L"Вкладки и порядок", g_fmtH2.Get(), Rc(482, 94, 850, 116), C(kColText));
+        DrawTxt(L"Перетаскивайте строки или используйте стрелки", g_fmtSmallMid.Get(), Rc(482, 118, 858, 138), C(kColSubtle));
+        DrawTxt(L"Включение и отключение модулей — на вкладке «Модули»", g_fmtSmallMid.Get(), Rc(482, 140, 858, 160), C(kColMuted));
+
+        FillRectC(Rc(482, 188, 858, 189), C(kColCardBorder));
+
+        const bool dragging = g_dragRow >= 0 && g_dragMoved;
+        for (int i = 0; i < kRowCount; ++i) {
+            const RowUi& row = g_rows[i];
+            const TabRowDef* def = FindRowDef(row.kind);
+            if (!def) continue;
+            const bool isDragged = dragging && i == g_dragRow;
+            const bool isHotRow = g_hot == RowId(i, 0);
+            if (isDragged) {
+                FillRRect(row.row, P(10.0f), C(kAccents[g_accentIndex].rgb, 0.16f));
+                StrokeRRect(row.row, P(10.0f), C(kAccents[g_accentIndex].rgb, 0.55f), std::max(1.0f, P(1.0f)));
+            } else if (isHotRow) {
+                FillRRect(row.row, P(10.0f), C(kColField, 0.75f));
+            }
+
+            const float cy = (row.row.top + row.row.bottom) * 0.5f;
+            const D2D1_RECT_F lr = D2D1::RectF(row.row.left + P(16), row.row.top, row.up.left - P(8), row.row.bottom);
+            DrawTxt(def->label, g_fmtBodyMid.Get(), lr, C(kColText));
+
+            // Up / down buttons.
+            const bool upEnabled = i > 0;
+            const bool downEnabled = i + 1 < kRowCount;
+            const bool upHot = upEnabled && g_hot == RowId(i, 2);
+            const bool downHot = downEnabled && g_hot == RowId(i, 3);
+            if (upHot) FillRRect(row.up, P(7.0f), C(kColFieldHover));
+            if (downHot) FillRRect(row.down, P(7.0f), C(kColFieldHover));
+            if (upEnabled) FillRRect(row.up, P(7.0f), C(kColField, upHot ? 1.0f : 0.7f));
+            if (downEnabled) FillRRect(row.down, P(7.0f), C(kColField, downHot ? 1.0f : 0.7f));
+            const float ux = (row.up.left + row.up.right) * 0.5f;
+            const float dx = (row.down.left + row.down.right) * 0.5f;
+            DrawChevron(ux, cy, P(4.5f), true, false, upEnabled ? (upHot ? accent : C(kColMuted)) : C(kColSubtle, 0.5f), std::max(1.5f, P(1.8f)));
+            DrawChevron(dx, cy, P(4.5f), false, true, downEnabled ? (downHot ? accent : C(kColMuted)) : C(kColSubtle, 0.5f), std::max(1.5f, P(1.8f)));
+
+            if (i + 1 < kRowCount) {
+                FillRectC(D2D1::RectF(row.row.left + P(10), row.row.bottom - std::max(1.0f, P(1.0f)), row.row.right - P(10), row.row.bottom), C(kColCardBorder, 0.55f));
+            }
+        }
+
+        // Reset order button.
+        const bool resetHot = g_hot == ID_RESET;
+        FillRRect(g_rcReset, P(9.0f), C(resetHot ? kColFieldHover : kColField));
+        StrokeRRect(g_rcReset, P(9.0f), resetHot ? accent : C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+        DrawTxt(L"Сбросить порядок", g_fmtSmallBoldCenter.Get(),
+                D2D1::RectF(g_rcReset.left, g_rcReset.top, g_rcReset.right, g_rcReset.bottom),
+                resetHot ? accent : C(kColMuted));
+    }
+    } else {
+        DrawGenericPage(accent);
+    }
+
+    // ── Footer ──────────────────────────────────────────────────────────────
+    DrawTxt(L"Разработчик: DeskHunt", g_fmtSmallMid.Get(), Rc(24, 634, 400, 666), C(kColSubtle));
+
+    {
+        // Status: unsaved hint or the "saved" flash.
+        std::wstring status;
+        D2D1_COLOR_F statusColor = C(kColMuted);
+        const ULONGLONG now = GetTickCount64();
+        if (now < g_savedFlashUntil) {
+            status = L"Сохранено";
+            statusColor = accent;
+        } else if (g_dirty) {
+            status = L"Есть несохранённые изменения";
+            statusColor = C(kColMuted);
+        }
+        if (!status.empty()) {
+            DrawTxt(status, g_fmtSmallRight.Get(), Rc(400, 636, 596, 664), statusColor);
+        }
+    }
+
+    const bool closeHot = g_hot == ID_CLOSE;
+    FillRRect(g_rcClose, P(10.0f), C(closeHot ? kColFieldHover : kColField));
+    StrokeRRect(g_rcClose, P(10.0f), C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+    DrawTxt(L"Закрыть", g_fmtBoldCenter.Get(), D2D1::RectF(g_rcClose.left, g_rcClose.top, g_rcClose.right, g_rcClose.bottom),
+            C(closeHot ? kColText : kColMuted));
+
+    const bool saveHot = g_hot == ID_SAVE;
+    D2D1_COLOR_F saveFill = accent;
+    if (saveHot) saveFill = D2D1::ColorF(std::min(1.0f, accent.r + 0.10f), std::min(1.0f, accent.g + 0.10f), std::min(1.0f, accent.b + 0.10f), 1.0f);
+    FillRRect(g_rcSave, P(10.0f), saveFill);
+    DrawTxt(L"Сохранить", g_fmtBoldCenter.Get(), D2D1::RectF(g_rcSave.left, g_rcSave.top, g_rcSave.right, g_rcSave.bottom), AccentInk());
+
+    // An open option list floats above every control and the footer.
+    DrawDropdownList();
+
+    const HRESULT hr = g_rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        g_rt.Reset();
+        g_brush.Reset();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    EndPaint(hwnd, &ps);
+}
+
+// ── window procedure ─────────────────────────────────────────────────────────
+inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_SIZE:
+            if (g_rt) {
+                const UINT w = LOWORD(lParam), h = HIWORD(lParam);
+                if (w > 0 && h > 0) g_rt->Resize(D2D1::SizeU(w, h));
+            }
+            if (g_edit) UpdateEditGeometry(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_DPICHANGED: {
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                             suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            Paint(hwnd);
+            return 0;
+        case WM_CTLCOLOREDIT:
+            if (reinterpret_cast<HWND>(lParam) == g_edit || reinterpret_cast<HWND>(lParam) == g_edit2) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(hdc, ToColorRef(kColText));
+                SetBkColor(hdc, ToColorRef(kColField));
+                if (!g_editBrush) RefreshEditBrush();
+                if (g_editBrush) return reinterpret_cast<LRESULT>(g_editBrush);
+            }
+            break;
+        case WM_COMMAND:
+            if (reinterpret_cast<HWND>(lParam) == g_edit) {
+                const WORD code = HIWORD(wParam);
+                if (code == EN_KILLFOCUS) {
+                    ApplyCityFromEdit();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            } else if (reinterpret_cast<HWND>(lParam) == g_edit2) {
+                if (HIWORD(wParam) == EN_KILLFOCUS) {
+                    wchar_t buf[512] = {};
+                    GetWindowTextW(g_edit2, buf, ARRAYSIZE(buf));
+                    std::wstring value(buf);
+                    while (!value.empty() && (value.front() == L' ' || value.front() == L'\t')) value.erase(value.begin());
+                    while (!value.empty() && (value.back() == L' ' || value.back() == L'\t' || value.back() == L'\r' || value.back() == L'\n')) value.pop_back();
+                    if (value != GetStr(L"Modules.ClipboardExcludedApps", L"")) {
+                        PushSetting(L"Modules.ClipboardExcludedApps", value);
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            return 0;
+        case WM_MOUSEMOVE: {
+            const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            g_mouse = {x, y};
+            if (g_activeSlider) {
+                UpdateSliderFromX(g_activeSlider, x, false);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (g_dragRow >= 0) {
+                if (!g_dragMoved) {
+                    if (std::abs(x - g_dragStart.x) + std::abs(y - g_dragStart.y) > static_cast<int>(P(6.0f))) g_dragMoved = true;
+                }
+                if (g_dragMoved) {
+                    int target = 0;
+                    for (int i = 0; i < kRowCount; ++i) {
+                        const float mid = (g_rows[i].row.top + g_rows[i].row.bottom) * 0.5f;
+                        if (static_cast<float>(y) >= mid) target = i;
+                    }
+                    if (target != g_dragRow) {
+                        MoveRow(g_dragRow, target);
+                        g_dragRow = target;
+                    }
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            const int hit = HitTest(x, y);
+            if (hit != g_hot) {
+                g_hot = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_hot != 0) { g_hot = 0; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            SetFocus(hwnd);
+            const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            g_mouse = {x, y};
+            const int hit = HitTest(x, y);
+            g_hot = hit;
+            HandleClick(hit, x, y);
+            if (IsWindow(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const int x = GET_X_LPARAM(lParam);
+            if (g_activeSlider) {
+                const int id = g_activeSlider;
+                g_activeSlider = 0;
+                ReleaseCapture();
+                UpdateSliderFromX(id, x, true);
+                if (IsWindow(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (g_dragRow >= 0) {
+                g_dragRow = -1;
+                g_dragMoved = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (reinterpret_cast<HWND>(lParam) != hwnd) {
+                g_activeSlider = 0;
+                g_dragRow = -1;
+                g_dragMoved = false;
+            }
+            return 0;
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                const int hit = HitTest(pt.x, pt.y);
+                if (hit >= ID_ROW_BASE) {
+                    const int sub = (hit - ID_ROW_BASE) % 10;
+                    SetCursor(LoadCursorW(nullptr, sub == 0 ? IDC_SIZEALL : IDC_HAND));
+                } else if (hit != ID_NONE || (g_edit && GetFocus() == g_edit)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                } else {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                }
+                return TRUE;
+            }
+            break;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                if (g_dropOpen != DropKind::None) {
+                    CloseDropdown();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                CloseAndDiscard();
+                return 0;
+            }
+            if (wParam == VK_RETURN) { SaveAll(); return 0; }
+            break;
+        case WM_TIMER:
+            if (wParam == 1) {
+                KillTimer(hwnd, 1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            mmi->ptMinTrackSize.x = 1;
+            mmi->ptMinTrackSize.y = 1;
+            return 0;
+        }
+        case WM_COPYDATA: {
+            const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+            if (!cds || cds->dwData != kSettingCopyDataMagic || !cds->lpData || cds->cbData < sizeof(wchar_t)) return 0;
+            const wchar_t* data = static_cast<const wchar_t*>(cds->lpData);
+            const size_t n = cds->cbData / sizeof(wchar_t);
+            const size_t keyLen = wcsnlen(data, n);
+            std::wstring key(data, keyLen);
+            std::wstring value;
+            if (keyLen + 1 < n) {
+                const wchar_t* v = data + keyLen + 1;
+                value.assign(v, wcsnlen(v, n - keyLen - 1));
+            }
+            ApplyExternalSetting(key, value);
+            return 1;
+        }
+        case WM_CLOSE:
+            CloseAndDiscard();
+            return 0;
+        case WM_DESTROY:
+            if (g_dirty) DiscardChanges();
+            if (g_editFont) { DeleteObject(g_editFont); g_editFont = nullptr; }
+            if (g_editBrush) { DeleteObject(g_editBrush); g_editBrush = nullptr; }
+            g_edit = nullptr;
+            g_edit2 = nullptr;
+            g_wnd = nullptr;
+            g_rt.Reset();
+            g_brush.Reset();
+            g_d2d.Reset();
+            g_dw.Reset();
+            g_roundStroke.Reset();
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ── open / close ─────────────────────────────────────────────────────────────
+inline void Open(HWND owner, void (*applyFn)()) {
+    g_applyFn = applyFn;
+    if (g_wnd && IsWindow(g_wnd)) {
+        ShowWindow(g_wnd, SW_RESTORE);
+        SetForegroundWindow(g_wnd);
+        SetFocus(g_wnd);
+        InvalidateRect(g_wnd, nullptr, FALSE);
+        return;
+    }
+
+    EnsureFactories();
+    const HINSTANCE inst = GetModuleHandleW(nullptr);
+    const wchar_t* kClass = L"DeskPulse.Settings";
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = nullptr;
+        wc.lpszClassName = kClass;
+        wc.hIcon = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+        if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        wc.hIconSm = wc.hIcon;
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+
+    g_snapshot = SnapshotStore();
+    g_dirty = false;
+    g_savedFlashUntil = 0;
+    g_hot = 0;
+    g_activeSlider = 0;
+    g_dragRow = -1;
+    g_dropOpen = DropKind::None;
+    g_page = 0;
+
+    UINT dpi = 96;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        using GetDpiForSystem_t = UINT(WINAPI*)();
+        auto fn = reinterpret_cast<GetDpiForSystem_t>(GetProcAddress(user32, "GetDpiForSystem"));
+        if (fn) dpi = fn();
+    }
+    const float sc = dpi / 96.0f;
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    const DWORD exStyle = WS_EX_APPWINDOW;
+    RECT wr = {0, 0, static_cast<LONG>(std::lround(900 * sc)), static_cast<LONG>(std::lround(680 * sc))};
+    AdjustWindowRectEx(&wr, style, FALSE, exStyle);
+    int winW = wr.right - wr.left, winH = wr.bottom - wr.top;
+
+    int px = CW_USEDEFAULT, py = CW_USEDEFAULT;
+    HMONITOR mon = MonitorFromWindow(owner ? owner : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        const RECT& wa = mi.rcWork;
+        px = wa.left + std::max<LONG>(0, (wa.right - wa.left - winW) / 2);
+        py = wa.top + std::max<LONG>(0, (wa.bottom - wa.top - winH) / 2);
+    }
+
+    g_wnd = CreateWindowExW(exStyle, kClass, L"DeskPulse — Настройки", style, px, py, winW, winH,
+                            owner, nullptr, inst, nullptr);
+    if (!g_wnd) return;
+
+    g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, g_wnd, nullptr, inst, nullptr);
+    if (g_edit) {
+        SendMessageW(g_edit, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        SetWindowSubclass(g_edit, EditSubclassProc, 1, 0);
+    }
+    g_edit2 = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | WS_CLIPSIBLINGS, 0, 0, 10, 10, g_wnd, nullptr, inst, nullptr);
+    if (g_edit2) {
+        SendMessageW(g_edit2, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        SetWindowTextW(g_edit2, GetStr(L"Modules.ClipboardExcludedApps", L"").c_str());
+        SetWindowSubclass(g_edit2, Edit2SubclassProc, 2, 0);
+        ShowWindow(g_edit2, SW_HIDE);
+    }
+
+    g_scale = sc;
+    ComputeLayout();
+    ComputeLayoutForRowGeometryOnly();
+    LoadUiFromStore();
+    RefreshEditBrush();
+    UpdateWindowChrome(g_wnd);
+    UpdateEditGeometry(g_wnd);
+
+    ShowWindow(g_wnd, SW_SHOW);
+    SetForegroundWindow(g_wnd);
+    SetFocus(g_wnd);
+    InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+} // namespace SettingsUI
