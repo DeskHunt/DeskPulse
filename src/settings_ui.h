@@ -221,6 +221,23 @@ inline const ShapeOption kShapes[] = {
 };
 constexpr int kShapeCount = 4;
 
+// Island mode and position options shared by the Settings dropdowns and the
+// island's existing persisted keys (Appearance.StripMode / Appearance.Position).
+inline const NamedOption kIslandModes[] = {
+    {L"0", L"Остров"},
+    {L"1", L"Полоска"},
+};
+constexpr int kIslandModeCount = 2;
+inline const NamedOption kIslandPositions[] = {
+    {L"top-center", L"Сверху по центру"},
+    {L"top-left", L"Сверху слева"},
+    {L"top-right", L"Сверху справа"},
+    {L"bottom-center", L"Снизу по центру"},
+    {L"bottom-left", L"Снизу слева"},
+    {L"bottom-right", L"Снизу справа"},
+};
+constexpr int kIslandPositionCount = 6;
+
 struct TabRowDef { const wchar_t* kind; const wchar_t* label; const wchar_t* toggleKey; };
 inline const TabRowDef kTabRows[] = {
     {L"calendar", L"Календарь", L"Modules.CalendarTab"},
@@ -228,7 +245,7 @@ inline const TabRowDef kTabRows[] = {
     {L"hardware", L"CPU / мониторинг", L"Modules.HardwareMonitorModule"},
     {L"bluetooth", L"Bluetooth", L"Modules.BluetoothTab"},
     {L"volume", L"Громкость", L"Modules.Volume"},
-    {L"clipboard", L"Clipboard History", L"Modules.ClipboardTab"},
+    {L"clipboard", L"Буфер", L"Modules.ClipboardTab"},
     {L"timer", L"DeskTimer", L"Modules.TimerModule"},
 };
 constexpr int kRowCount = 7;
@@ -364,13 +381,21 @@ struct RowUi {
     D2D1_RECT_F down{};
 };
 inline RowUi g_rows[kRowCount];
+inline int g_visibleRowCount = 0;
+inline std::vector<std::wstring> g_sceneOrder;
 
-// Open dropdown list (Background / Theme fields open a real option list now
-// instead of cycling with arrow buttons).
-enum class DropKind { None, Backdrop, Theme };
+// Open dropdown list (Background / Theme / Island mode / Island position).
+enum class DropKind { None, Backdrop, Theme, IslandMode, IslandPosition };
 inline DropKind g_dropOpen = DropKind::None;
 constexpr float kRowsTopDip = 194.0f;
 constexpr float kRowHDip = 46.0f;
+constexpr float kContentTopDip = 76.0f;
+constexpr float kFooterReserveDip = 68.0f;
+constexpr float kMainContentBottomDip = 876.0f;
+inline int g_clientH = 0;
+inline int g_clientW = 0;
+inline float g_scrollY = 0.0f;
+inline float g_scrollMax = 0.0f;
 constexpr float kSwatchRow0Y = 199.0f;
 constexpr float kSwatchRow1Y = 220.0f;
 constexpr float kSwatchCol0X = 267.0f;
@@ -391,7 +416,7 @@ inline HWND g_edit2 = nullptr;               // "excluded apps" edit on the Clip
 inline bool g_genericEditActive = false;
 inline D2D1_RECT_F g_genericEditRect{};
 inline int g_page = 0;
-constexpr int kPageCount = 7;
+constexpr int kPageCount = 6;
 inline D2D1_RECT_F g_pageTabs[kPageCount];
 
 struct PageRow {
@@ -427,8 +452,9 @@ inline POINT g_dragStart{};
 inline POINT g_mouse{-1, -1};
 
 // layout rects, in physical pixels
-inline D2D1_RECT_F g_rcCardAppearance{}, g_rcCardSystem{}, g_rcCardTabs{};
-inline D2D1_RECT_F g_rcBackdrop{}, g_rcTheme{};
+inline D2D1_RECT_F g_rcCardAppearance{}, g_rcCardSystem{}, g_rcCardTabs{}, g_rcCardIsland{};
+inline D2D1_RECT_F g_rcBackdrop{}, g_rcTheme{}, g_rcIslandMode{}, g_rcIslandPosition{};
+inline D2D1_RECT_F g_rcOffsetXMinus{}, g_rcOffsetXPlus{}, g_rcOffsetYMinus{}, g_rcOffsetYPlus{};
 inline D2D1_RECT_F g_swatches[kAccentCount];
 inline D2D1_RECT_F g_rcOpacity{}, g_rcVolume{}, g_rcCityLabel{}, g_rcCity{};
 inline D2D1_RECT_F g_rcTopmost{}, g_rcAutostart{}, g_rcMedia{}, g_rcCalTime{}, g_rcReset{};
@@ -450,6 +476,8 @@ enum : int {
     ID_SWATCH_BASE = 200,
     ID_SHAPE_BASE = 250,
     ID_OPACITY = 40, ID_VOLUME = 41,
+    ID_ISLAND_MODE_FIELD, ID_ISLAND_POS_FIELD,
+    ID_OFFSET_X_MINUS, ID_OFFSET_X_PLUS, ID_OFFSET_Y_MINUS, ID_OFFSET_Y_PLUS,
     ID_DROPDOWN_ITEM_BASE = 60,
     ID_ROW_BASE = 100,  // + row*10 + (0 row, 1 checkbox, 2 up, 3 down)
 };
@@ -563,7 +591,7 @@ inline void BuildPageRows() {
     };
 
     switch (g_page) {
-        case 1:  // Modules
+        case 1:  // Scenes: availability of DeskPulse scenes
             toggle(L"Modules.Media", L"Медиаплеер");
             toggle(L"Modules.HardwareMonitorModule", L"System Monitor (CPU / RAM / GPU / сеть / диски)");
             toggle(L"Modules.BluetoothTab", L"Bluetooth");
@@ -571,10 +599,10 @@ inline void BuildPageRows() {
             toggle(L"Modules.CalendarTab", L"Календарь");
             toggle(L"Modules.CalendarShowTime", L"Показывать время в календаре");
             toggle(L"Modules.Weather", L"Погода");
-            toggle(L"Modules.ClipboardTab", L"Clipboard History (буфер обмена)");
+            toggle(L"Modules.ClipboardTab", L"Буфер");
             toggle(L"Modules.TimerModule", L"DeskTimer (таймер и Pomodoro)");
             toggle(L"Modules.BluetoothIndicator", L"Bluetooth: показывать в компактной панели", true);
-            info(L"Отключённый модуль не работает в фоне и не показывает интерфейс.\nГалочка «в компактной панели» скрывает только индикатор — модуль продолжает работать.");
+            info(L"Отключённая сцена не работает в фоне и не показывает интерфейс.\nГалочка «в компактной панели» скрывает только индикатор — сцена продолжает работать.");
             break;
         case 2: {  // System monitor
             toggle(L"Modules.HardwareShowCpu", L"Показывать CPU");
@@ -626,7 +654,7 @@ inline void BuildPageRows() {
                    {L"links", L"internal"}, {L"Ссылки на оригиналы", L"Внутренние копии"}, L"links");
             number(L"Modules.FileTrayMaxItems", L"Максимум файлов File Tray", 1, 25, 1, 10);
             toggle(L"Modules.FileTrayPersist", L"Сохранять File Tray после перезапуска");
-            info(L"File Tray и Clipboard History — отдельные списки: File Tray хранит файлы для переноса.\n«Ссылки» не копируют файлы; «Внутренние копии» копируют их в хранилище DeskPulse и удаляют копии при удалении из списка.");
+            info(L"File Tray и история буфера — отдельные списки: File Tray хранит файлы для переноса.\n«Ссылки» не копируют файлы; «Внутренние копии» копируют их в хранилище DeskPulse и удаляют копии при удалении из списка.");
             toggle(L"Modules.ClipboardTab", L"История буфера обмена");
             number(L"Modules.ClipboardMaxItems", L"Максимум записей", 1, 20, 1, 20);
             toggle(L"Modules.ClipboardSaveImages", L"Сохранять изображения");
@@ -649,35 +677,13 @@ inline void BuildPageRows() {
             number(L"Modules.PomodoroLongBreakMinutes", L"Длинный перерыв, мин", 0, 90, 1, 15);
             number(L"Modules.PomodoroCycles", L"Рабочих циклов до длинного перерыва", 1, 12, 1, 4);
             toggle(L"Modules.TimerSound", L"Звуковой сигнал по завершении интервала");
-            info(g_hooks.timerStatus ? g_hooks.timerStatus() : std::wstring(L"Таймер недоступен"));
+            info(g_hooks.timerStatus ? g_hooks.timerStatus() : std::wstring(L"DeskTimer недоступен"));
             button(PageAction::TimerPrimary, g_hooks.timerPrimaryLabel ? g_hooks.timerPrimaryLabel().c_str() : L"Старт");
             button(PageAction::TimerSkip, L"Пропустить интервал");
             button(PageAction::TimerReset, L"Сбросить таймер", true);
             info(g_hooks.timerStats ? g_hooks.timerStats() : std::wstring(L"Статистика недоступна"));
-            info(L"Запуск: кнопка «Старт» здесь или на вкладке «Таймер» в острове.\nСеанс и время окончания сохраняются: после перезапуска таймер продолжает идти.");
+            info(L"Запуск: кнопка «Старт» здесь или на сцене «DeskTimer» в острове.\nСеанс и время окончания сохраняются: после перезапуска таймер продолжает идти.");
             break;
-        case 6: {  // Island: mode, position and edge offsets
-            PageRow mode;
-            mode.type = PageRowType::Choice;
-            mode.action = PageAction::Cycle;
-            mode.key = L"Appearance.StripMode";
-            mode.label = L"Режим отображения";
-            mode.options = {L"0", L"1"};
-            mode.optionLabels = {L"Остров", L"Полоска"};
-            mode.value = EffectiveStripMode() ? L"Полоска" : L"Остров";
-            g_pageRows.push_back(std::move(mode));
-            choice(L"Appearance.Position", L"Положение острова",
-                   {L"top-center", L"top-left", L"top-right", L"bottom-center", L"bottom-left", L"bottom-right"},
-                   {L"Сверху по центру", L"Сверху слева", L"Сверху справа",
-                    L"Снизу по центру", L"Снизу слева", L"Снизу справа"},
-                   L"top-center");
-            number(L"Appearance.OffsetX", L"Отступ по горизонтали, px", -600, 600, 5, 0);
-            number(L"Appearance.OffsetY", L"Отступ от края по вертикали, px", -200, 400, 5, 0);
-            info(L"Режим и положение применяются сразу и сохраняются по кнопке «Сохранить».\nТе же настройки доступны в правом контекстном меню острова.");
-            info(L"Положительный X сдвигает вправо, отрицательный — влево.\nY задаёт отступ сверху или снизу; за пределы рабочей области остров не выходит.");
-            info(L"Верхние вырезы macOS и Windows доступны только у верхнего края.\nПри переключении на нижнее положение остров временно принимает форму панели.");
-            break;
-        }
         default: break;
     }
 
@@ -726,6 +732,12 @@ inline void ApplyTimerProfile(const std::wstring& profile) {
     }
 }
 
+inline bool IsSceneToggleKey(const std::wstring& key);
+inline void LoadRowsFromStore();
+inline bool IsSceneActiveKind(const std::wstring& kind);
+inline void BuildVisibleRows();
+inline void ComputeLayoutForRowGeometryOnly();
+
 inline void HandleGenericClick(int rowIndex, int sub) {
     BuildPageRows();
     if (rowIndex < 0 || rowIndex >= static_cast<int>(g_pageRows.size())) return;
@@ -773,6 +785,9 @@ inline void HandleGenericClick(int rowIndex, int sub) {
             const bool next = !GetBool(r.key.c_str(), true);
             PushSetting(r.key.c_str(), next ? L"1" : L"0");
             if (!next && r.key == L"Modules.TimerModule" && g_hooks.timerReset) g_hooks.timerReset();
+            // Availability is set here; the order list on "Основное" shows only
+            // active scenes and updates immediately, without losing their order.
+            if (IsSceneToggleKey(r.key)) LoadRowsFromStore();
             break;
         }
         case PageAction::SelectAllDisks:
@@ -783,13 +798,6 @@ inline void HandleGenericClick(int rowIndex, int sub) {
             break;
         case PageAction::Cycle: {
             if (r.options.empty()) break;
-            if (r.key == L"Appearance.StripMode") {
-                const int next = EffectiveStripMode() ? 0 : 1;
-                SetAndBroadcast(L"StripModeOverride", L"-1");
-                SetAndBroadcast(L"StripModeOverrideBase", L"0");
-                PushSetting(L"Appearance.StripMode", next ? L"1" : L"0");
-                break;
-            }
             size_t cur = 0;
             const std::wstring curId = GetStr(r.key.c_str(), L"");
             for (size_t i = 0; i < r.options.size(); ++i) if (r.options[i] == curId) { cur = i; break; }
@@ -982,51 +990,86 @@ inline void DrawCheckbox(bool checked, bool enabled, const D2D1_RECT_F& box, con
 }
 
 // ── layout ───────────────────────────────────────────────────────────────────
-inline void ComputeLayout() {
-    g_rcCardAppearance = Rc(24, 82, 444, 386);
-    g_rcCardSystem = Rc(24, 400, 444, 612);
-    g_rcCardTabs = Rc(464, 82, 876, 612);
+inline void UpdateScrollState() {
+    const float scale = g_scale > 0.0f ? g_scale : 1.0f;
+    const float hDip = g_clientH > 0 ? static_cast<float>(g_clientH) / scale : 944.0f;
+    const float visibleBottom = hDip - kFooterReserveDip;
+    g_scrollMax = std::max(0.0f, (kMainContentBottomDip - visibleBottom) * scale);
+    if (g_page != 0) g_scrollY = 0.0f;
+    else g_scrollY = std::clamp(g_scrollY, 0.0f, g_scrollMax);
+}
+inline float MainScrollDip() { return (g_page == 0 && g_scale > 0.0f) ? g_scrollY / g_scale : 0.0f; }
+inline D2D1_RECT_F MainRc(float l, float t, float r, float b) {
+    const float sy = MainScrollDip();
+    return Rc(l, t - sy, r, b - sy);
+}
+inline bool InMainContentViewport(int y) {
+    const float top = P(kContentTopDip);
+    const float bottom = g_clientH > 0 ? static_cast<float>(g_clientH) - P(kFooterReserveDip) : 1.0e9f;
+    return static_cast<float>(y) >= top && static_cast<float>(y) <= bottom;
+}
 
-    g_rcBackdrop = Rc(258, 122, 426, 154);
-    g_rcTheme = Rc(258, 160, 426, 192);
-
-    for (int i = 0; i < kAccentCount; ++i) {
-        const float cx = SwatchCenterX(i);
-        const float cy = (i < kSwatchPerRow) ? kSwatchRow0Y : kSwatchRow1Y;
-        g_swatches[i] = Rc(cx - 10.5f, cy - 10.5f, cx + 10.5f, cy + 10.5f);
-    }
-
-    g_rcOpacity = Rc(42, 262, 426, 292);
-    for (int i = 0; i < kShapeCount; ++i) {
-        const int col = i % 2;
-        const int row = i / 2;
-        const float left = 42.0f + static_cast<float>(col) * 196.0f;
-        const float top = 326.0f + static_cast<float>(row) * 28.0f;
-        g_shapeCards[i] = Rc(left, top, left + 188.0f, top + 24.0f);
-    }
-    g_rcCityLabel = Rc(42, 438, 426, 458);
-    g_rcCity = Rc(44, 458, 424, 488);
-    g_rcVolume = Rc(42, 511, 426, 541);
-    g_rcTopmost = Rc(36, 546, 432, 576);
-    g_rcAutostart = Rc(36, 578, 432, 608);
-
-    g_rcReset = Rc(696, 548, 858, 580);
-
+inline void ComputeLayoutForRowGeometryOnly() {
     const float rowsTop = kRowsTopDip;
     for (int i = 0; i < kRowCount; ++i) {
         const float top = rowsTop + i * kRowHDip;
         const float bot = top + kRowHDip;
         const float cy = (top + bot) * 0.5f;
-        g_rows[i].row = Rc(474, top, 866, bot);
-        g_rows[i].up = Rc(792, cy - 14, 820, cy + 14);
-        g_rows[i].down = Rc(826, cy - 14, 854, cy + 14);
+        g_rows[i].row = MainRc(474, top, 866, bot);
+        g_rows[i].up = MainRc(792, cy - 14, 820, cy + 14);
+        g_rows[i].down = MainRc(826, cy - 14, 854, cy + 14);
+    }
+}
+
+inline void ComputeLayout() {
+    UpdateScrollState();
+    const float scale = g_scale > 0.0f ? g_scale : 1.0f;
+    const float hDip = g_clientH > 0 ? static_cast<float>(g_clientH) / scale : 944.0f;
+    const float wDip = g_clientW > 0 ? static_cast<float>(g_clientW) / scale : 900.0f;
+
+    g_rcCardAppearance = MainRc(24, 82, 444, 386);
+    g_rcCardSystem = MainRc(24, 400, 444, 612);
+    g_rcCardTabs = MainRc(464, 82, 876, 612);
+    g_rcCardIsland = MainRc(464, 626, 876, 862);
+
+    g_rcBackdrop = MainRc(258, 122, 426, 154);
+    g_rcTheme = MainRc(258, 160, 426, 192);
+    g_rcIslandMode = MainRc(646, 662, 858, 694);
+    g_rcIslandPosition = MainRc(646, 700, 858, 732);
+
+    for (int i = 0; i < kAccentCount; ++i) {
+        const float cx = SwatchCenterX(i);
+        const float cy = (i < kSwatchPerRow) ? kSwatchRow0Y : kSwatchRow1Y;
+        g_swatches[i] = MainRc(cx - 10.5f, cy - 10.5f, cx + 10.5f, cy + 10.5f);
     }
 
-    g_rcSave = Rc(746, 632, 876, 668);
-    g_rcClose = Rc(608, 632, 732, 668);
+    g_rcOpacity = MainRc(42, 262, 426, 292);
+    for (int i = 0; i < kShapeCount; ++i) {
+        const int col = i % 2;
+        const int row = i / 2;
+        const float left = 42.0f + static_cast<float>(col) * 196.0f;
+        const float top = 326.0f + static_cast<float>(row) * 28.0f;
+        g_shapeCards[i] = MainRc(left, top, left + 188.0f, top + 24.0f);
+    }
+    g_rcCityLabel = MainRc(42, 438, 426, 458);
+    g_rcCity = MainRc(44, 458, 424, 488);
+    g_rcVolume = MainRc(42, 511, 426, 541);
+    g_rcTopmost = MainRc(36, 546, 432, 576);
+    g_rcAutostart = MainRc(36, 578, 432, 608);
+
+    g_rcReset = MainRc(696, 548, 858, 580);
+    g_rcOffsetXMinus = MainRc(786, 741, 818, 769);
+    g_rcOffsetXPlus = MainRc(832, 741, 864, 769);
+    g_rcOffsetYMinus = MainRc(786, 779, 818, 807);
+    g_rcOffsetYPlus = MainRc(832, 779, 864, 807);
+
+    ComputeLayoutForRowGeometryOnly();
+
+    g_rcSave = Rc(wDip - 154, hDip - 48, wDip - 24, hDip - 12);
+    g_rcClose = Rc(wDip - 292, hDip - 48, wDip - 168, hDip - 12);
 
     // Settings page tabs in the header.
-    static const float kTabW[kPageCount] = {86.0f, 72.0f, 78.0f, 82.0f, 68.0f, 68.0f, 72.0f};
+    static const float kTabW[kPageCount] = {86.0f, 72.0f, 78.0f, 82.0f, 68.0f, 84.0f};
     float tabX = 300.0f;
     for (int i = 0; i < kPageCount; ++i) {
         g_pageTabs[i] = Rc(tabX, 38.0f, tabX + kTabW[i], 68.0f);
@@ -1035,13 +1078,40 @@ inline void ComputeLayout() {
 }
 
 // ── tab order helpers ────────────────────────────────────────────────────────
+inline bool IsSceneToggleKey(const std::wstring& key) {
+    for (const auto& d : kTabRows) {
+        if (d.toggleKey && key == d.toggleKey) return true;
+    }
+    return false;
+}
+inline bool IsSceneActiveKind(const std::wstring& kind) {
+    const TabRowDef* d = FindRowDef(kind);
+    if (!d) return false;
+    return !d->toggleKey || GetBool(d->toggleKey, true);
+}
+
+// Visible rows are the active scenes in g_sceneOrder; disabled scenes keep
+// their slot in g_sceneOrder so re-enabling restores their place and settings.
+inline void BuildVisibleRows() {
+    g_visibleRowCount = 0;
+    for (const std::wstring& kind : g_sceneOrder) {
+        if (!IsSceneActiveKind(kind) || g_visibleRowCount >= kRowCount) continue;
+        const TabRowDef* def = FindRowDef(kind);
+        RowUi& row = g_rows[g_visibleRowCount++];
+        row = RowUi{};
+        row.kind = kind;
+        row.checked = (def && def->toggleKey) ? GetBool(def->toggleKey, true) : true;
+    }
+    for (int i = g_visibleRowCount; i < kRowCount; ++i) g_rows[i] = RowUi{};
+    ComputeLayoutForRowGeometryOnly();
+}
+
 inline void WriteVisibleOrder() {
     std::vector<std::wstring> full = FullTabOrderFromStore();
-    int visibleIdx = 0;
+    size_t sceneIdx = 0;
     for (std::wstring& kind : full) {
-        if (IsVisibleKind(kind) && visibleIdx < kRowCount) {
-            kind = g_rows[visibleIdx].kind;
-            ++visibleIdx;
+        if (IsVisibleKind(kind)) {
+            if (sceneIdx < g_sceneOrder.size()) kind = g_sceneOrder[sceneIdx++];
         }
     }
     std::wstring joined;
@@ -1052,39 +1122,33 @@ inline void WriteVisibleOrder() {
     PushSetting(L"Modules.TabOrder", joined);
 }
 
-inline void ComputeLayoutForRowGeometryOnly();
-
 inline void MoveRow(int from, int to) {
-    if (from < 0 || from >= kRowCount || to < 0 || to >= kRowCount || from == to) return;
-    RowUi moved = g_rows[from];
-    if (from < to) {
-        for (int i = from; i < to; ++i) g_rows[i] = g_rows[i + 1];
-    } else {
-        for (int i = from; i > to; --i) g_rows[i] = g_rows[i - 1];
+    if (from < 0 || from >= g_visibleRowCount || to < 0 || to >= g_visibleRowCount || from == to) return;
+    std::vector<std::wstring> visible;
+    visible.reserve(static_cast<size_t>(g_visibleRowCount));
+    for (int i = 0; i < g_visibleRowCount; ++i) visible.push_back(g_rows[i].kind);
+    const std::wstring moved = visible[static_cast<size_t>(from)];
+    visible.erase(visible.begin() + from);
+    visible.insert(visible.begin() + to, moved);
+    // Put the reordered active kinds back into the slots they occupy in the
+    // full scene order; disabled scenes keep their slots untouched.
+    std::vector<size_t> activeSlots;
+    for (size_t i = 0; i < g_sceneOrder.size(); ++i) {
+        if (IsSceneActiveKind(g_sceneOrder[i])) activeSlots.push_back(i);
     }
-    g_rows[to] = moved;
-    // Slots are fixed: only the row contents moved, so restore the geometry.
-    ComputeLayoutForRowGeometryOnly();
+    for (size_t i = 0; i < activeSlots.size() && i < visible.size(); ++i) {
+        g_sceneOrder[activeSlots[i]] = visible[i];
+    }
+    BuildVisibleRows();
     WriteVisibleOrder();
-}
-
-inline void ComputeLayoutForRowGeometryOnly() {
-    const float rowsTop = kRowsTopDip;
-    for (int i = 0; i < kRowCount; ++i) {
-        const float top = rowsTop + i * kRowHDip;
-        const float bot = top + kRowHDip;
-        const float cy = (top + bot) * 0.5f;
-        g_rows[i].row = Rc(474, top, 866, bot);
-        g_rows[i].up = Rc(792, cy - 14, 820, cy + 14);
-        g_rows[i].down = Rc(826, cy - 14, 854, cy + 14);
-    }
 }
 
 inline void ResetVisibleOrder() {
     static const wchar_t* kDefaultVisible[kRowCount] = {L"calendar", L"weather", L"hardware", L"bluetooth",
                                                        L"volume", L"clipboard", L"timer"};
-    for (int i = 0; i < kRowCount; ++i) g_rows[i].kind = kDefaultVisible[i];
-    ComputeLayoutForRowGeometryOnly();
+    g_sceneOrder.clear();
+    for (int i = 0; i < kRowCount; ++i) g_sceneOrder.emplace_back(kDefaultVisible[i]);
+    BuildVisibleRows();
     WriteVisibleOrder();
 }
 
@@ -1095,7 +1159,7 @@ inline int FindOption(const NamedOption* opts, int count, const std::wstring& id
 }
 
 inline void LoadRowsFromStore() {
-    std::vector<std::wstring> visible;
+    g_sceneOrder.clear();
     const std::wstring raw = GetStr(L"Modules.TabOrder", L"");
     size_t start = 0;
     while (start <= raw.size()) {
@@ -1103,19 +1167,18 @@ inline void LoadRowsFromStore() {
         std::wstring token = raw.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
         while (!token.empty() && (token.front() == L' ' || token.front() == L'\t')) token.erase(token.begin());
         while (!token.empty() && (token.back() == L' ' || token.back() == L'\t' || token.back() == L'\r' || token.back() == L'\n')) token.pop_back();
-        if (IsVisibleKind(token) && std::find(visible.begin(), visible.end(), token) == visible.end()) visible.push_back(token);
+        if (IsVisibleKind(token) && std::find(g_sceneOrder.begin(), g_sceneOrder.end(), token) == g_sceneOrder.end()) {
+            g_sceneOrder.push_back(token);
+        }
         if (comma == std::wstring::npos) break;
         start = comma + 1;
     }
     for (const auto& d : kTabRows) {
-        if (std::find(visible.begin(), visible.end(), std::wstring(d.kind)) == visible.end()) visible.push_back(d.kind);
+        if (std::find(g_sceneOrder.begin(), g_sceneOrder.end(), std::wstring(d.kind)) == g_sceneOrder.end()) {
+            g_sceneOrder.emplace_back(d.kind);
+        }
     }
-    for (int i = 0; i < kRowCount; ++i) {
-        g_rows[i].kind = visible[static_cast<size_t>(i)];
-        const TabRowDef* def = FindRowDef(g_rows[i].kind);
-        if (!def) { g_rows[i].checked = true; continue; }
-        g_rows[i].checked = def->toggleKey ? GetBool(def->toggleKey, true) : true;
-    }
+    BuildVisibleRows();
 }
 
 inline bool ShapeDisabled(int index) {
@@ -1212,6 +1275,9 @@ inline void ApplyExternalSetting(const std::wstring& key, const std::wstring& va
     } else if (key == L"Appearance.ShapeStyle") {
         g_shapeIndex = ShapeIndexFromValue(value);
         if (g_wnd) InvalidateRect(g_wnd, nullptr, FALSE);
+    } else if (IsSceneToggleKey(key) || key == L"Modules.TabOrder") {
+        LoadRowsFromStore();
+        if (g_wnd) InvalidateRect(g_wnd, nullptr, FALSE);
     }
 }
 
@@ -1295,23 +1361,56 @@ inline void SelectAccent(int index) {
     }
 }
 
+inline D2D1_RECT_F DropdownFieldRect(DropKind kind) {
+    if (kind == DropKind::Backdrop) return g_rcBackdrop;
+    if (kind == DropKind::Theme) return g_rcTheme;
+    if (kind == DropKind::IslandMode) return g_rcIslandMode;
+    if (kind == DropKind::IslandPosition) return g_rcIslandPosition;
+    return D2D1::RectF();
+}
 inline int DropdownCount() {
     if (g_dropOpen == DropKind::Backdrop) return kBackdropCount;
     if (g_dropOpen == DropKind::Theme) return kThemeCount;
+    if (g_dropOpen == DropKind::IslandMode) return kIslandModeCount;
+    if (g_dropOpen == DropKind::IslandPosition) return kIslandPositionCount;
     return 0;
 }
 inline const NamedOption* DropdownOptions() {
-    return g_dropOpen == DropKind::Backdrop ? kBackdrops : kBaseThemes;
+    if (g_dropOpen == DropKind::Backdrop) return kBackdrops;
+    if (g_dropOpen == DropKind::Theme) return kBaseThemes;
+    if (g_dropOpen == DropKind::IslandMode) return kIslandModes;
+    if (g_dropOpen == DropKind::IslandPosition) return kIslandPositions;
+    return nullptr;
 }
 inline int DropdownSelected() {
-    return g_dropOpen == DropKind::Backdrop ? g_backdropIndex : g_themeIndex;
+    if (g_dropOpen == DropKind::Backdrop) return g_backdropIndex;
+    if (g_dropOpen == DropKind::Theme) return g_themeIndex;
+    if (g_dropOpen == DropKind::IslandMode) return EffectiveStripMode();
+    if (g_dropOpen == DropKind::IslandPosition) {
+        const std::wstring cur = GetStr(L"Appearance.Position", L"top-center");
+        for (int i = 0; i < kIslandPositionCount; ++i) {
+            if (_wcsicmp(kIslandPositions[i].id, cur.c_str()) == 0) return i;
+        }
+        return 0;
+    }
+    return 0;
 }
 inline bool DropdownListRect(D2D1_RECT_F* out) {
     if (g_dropOpen == DropKind::None || !out) return false;
-    const D2D1_RECT_F& field = (g_dropOpen == DropKind::Backdrop) ? g_rcBackdrop : g_rcTheme;
+    const D2D1_RECT_F field = DropdownFieldRect(g_dropOpen);
     const float pad = P(4.0f), itemH = P(30.0f);
-    *out = D2D1::RectF(field.left, field.bottom + P(4.0f), field.right,
-                       field.bottom + P(4.0f) + pad * 2.0f + itemH * DropdownCount());
+    const float listH = pad * 2.0f + itemH * DropdownCount();
+    float top = field.bottom + P(4.0f);
+    if (g_wnd && IsWindow(g_wnd)) {
+        RECT cr{};
+        GetClientRect(g_wnd, &cr);
+        const float bottomLimit = static_cast<float>(cr.bottom) - P(8.0f);
+        if (top + listH > bottomLimit) {
+            const float above = field.top - P(4.0f) - listH;
+            top = above >= P(8.0f) ? above : std::max(P(8.0f), bottomLimit - listH);
+        }
+    }
+    *out = D2D1::RectF(field.left, top, field.right, top + listH);
     return true;
 }
 inline int DropdownItemAt(int x, int y) {
@@ -1337,8 +1436,30 @@ inline void ChooseDropdownItem(int idx) {
         if (idx >= 0 && idx < kThemeCount && idx != g_themeIndex) {
             SetThemeIndex(idx);
         }
+    } else if (g_dropOpen == DropKind::IslandMode) {
+        if (idx >= 0 && idx < kIslandModeCount) {
+            // Keep the existing override contract: choosing a mode in Settings
+            // writes Appearance.StripMode and clears the right-click override.
+            bool changed = SetAndBroadcast(L"StripModeOverride", L"-1");
+            changed |= SetAndBroadcast(L"StripModeOverrideBase", L"0");
+            changed |= SetAndBroadcast(L"Appearance.StripMode", idx == 1 ? L"1" : L"0");
+            if (changed) ApplyLive();
+        }
+    } else if (g_dropOpen == DropKind::IslandPosition) {
+        if (idx >= 0 && idx < kIslandPositionCount) {
+            const std::wstring id = kIslandPositions[idx].id;
+            if (GetStr(L"Appearance.Position", L"top-center") != id) {
+                PushSetting(L"Appearance.Position", id);
+            }
+        }
     }
     CloseDropdown();
+}
+
+inline void AdjustIslandOffset(const wchar_t* key, int delta, int lo, int hi) {
+    const int cur = std::clamp(GetInt(key, 0), lo, hi);
+    const int next = std::clamp(cur + delta, lo, hi);
+    if (next != cur) PushSetting(key, std::to_wstring(next));
 }
 
 inline void UpdateSliderFromX(int id, int x, bool final) {
@@ -1399,6 +1520,13 @@ inline int HitTest(int x, int y) {
     }
     if (InRect(g_rcSave, x, y)) return ID_SAVE;
     if (InRect(g_rcClose, x, y)) return ID_CLOSE;
+    if (!InMainContentViewport(y)) return ID_NONE;
+    if (InRect(g_rcIslandMode, x, y)) return ID_ISLAND_MODE_FIELD;
+    if (InRect(g_rcIslandPosition, x, y)) return ID_ISLAND_POS_FIELD;
+    if (InRect(g_rcOffsetXMinus, x, y)) return ID_OFFSET_X_MINUS;
+    if (InRect(g_rcOffsetXPlus, x, y)) return ID_OFFSET_X_PLUS;
+    if (InRect(g_rcOffsetYMinus, x, y)) return ID_OFFSET_Y_MINUS;
+    if (InRect(g_rcOffsetYPlus, x, y)) return ID_OFFSET_Y_PLUS;
     if (InRect(g_rcBackdrop, x, y)) return ID_BACKDROP_FIELD;
     if (InRect(g_rcTheme, x, y)) return ID_THEME_FIELD;
     for (int i = 0; i < kAccentCount; ++i) {
@@ -1412,7 +1540,7 @@ inline int HitTest(int x, int y) {
     if (InRect(g_rcTopmost, x, y)) return ID_TOPMOST;
     if (InRect(g_rcAutostart, x, y)) return ID_AUTOSTART;
     if (InRect(g_rcReset, x, y)) return ID_RESET;
-    for (int i = 0; i < kRowCount; ++i) {
+    for (int i = 0; i < g_visibleRowCount; ++i) {
         if (!InRect(g_rows[i].row, x, y)) continue;
         if (InRect(g_rows[i].up, x, y)) return RowId(i, 2);
         if (InRect(g_rows[i].down, x, y)) return RowId(i, 3);
@@ -1432,9 +1560,11 @@ inline void HandleClick(int id, int x, int y) {
     }
     if (id >= 400 && id < 400 + kPageCount) {
         g_page = id - 400;
+        g_scrollY = 0.0f;
         CloseDropdown();
         g_hot = 0;
         BuildPageRows();
+        if (g_page == 0) LoadRowsFromStore();
         return;
     }
     if (id >= 500) {
@@ -1453,6 +1583,20 @@ inline void HandleClick(int id, int x, int y) {
         g_hot = 0;
         return;
     }
+    if (id == ID_ISLAND_MODE_FIELD) {
+        g_dropOpen = (g_dropOpen == DropKind::IslandMode) ? DropKind::None : DropKind::IslandMode;
+        g_hot = 0;
+        return;
+    }
+    if (id == ID_ISLAND_POS_FIELD) {
+        g_dropOpen = (g_dropOpen == DropKind::IslandPosition) ? DropKind::None : DropKind::IslandPosition;
+        g_hot = 0;
+        return;
+    }
+    if (id == ID_OFFSET_X_MINUS) { AdjustIslandOffset(L"Appearance.OffsetX", -5, -600, 600); return; }
+    if (id == ID_OFFSET_X_PLUS) { AdjustIslandOffset(L"Appearance.OffsetX", 5, -600, 600); return; }
+    if (id == ID_OFFSET_Y_MINUS) { AdjustIslandOffset(L"Appearance.OffsetY", -5, -200, 400); return; }
+    if (id == ID_OFFSET_Y_PLUS) { AdjustIslandOffset(L"Appearance.OffsetY", 5, -200, 400); return; }
     if (id >= ID_SWATCH_BASE && id < ID_SWATCH_BASE + kAccentCount) { SelectAccent(id - ID_SWATCH_BASE); return; }
     if (id >= ID_SHAPE_BASE && id < ID_SHAPE_BASE + kShapeCount) { SelectShape(id - ID_SHAPE_BASE); return; }
     if (id == ID_OPACITY || id == ID_VOLUME) {
@@ -1471,7 +1615,7 @@ inline void HandleClick(int id, int x, int y) {
     if (id >= ID_ROW_BASE) {
         const int row = (id - ID_ROW_BASE) / 10;
         const int sub = (id - ID_ROW_BASE) % 10;
-        if (row < 0 || row >= kRowCount) return;
+        if (row < 0 || row >= g_visibleRowCount) return;
         if (sub == 2) { MoveRow(row, row - 1); return; }
         if (sub == 3) { MoveRow(row, row + 1); return; }
         if (sub == 0) {
@@ -1496,16 +1640,20 @@ inline void UpdateEditGeometry(HWND hwnd) {
         if (g_edit2) SendMessageW(g_edit2, WM_SETFONT, reinterpret_cast<WPARAM>(g_editFont), TRUE);
     }
     if (g_edit) {
+        bool visible = false;
         if (g_page == 0) {
-            const int x = static_cast<int>(std::lround(g_rcCity.left + P(1.5f)));
-            const int y = static_cast<int>(std::lround(g_rcCity.top + P(1.5f)));
-            const int w = static_cast<int>(std::lround(g_rcCity.right - g_rcCity.left - P(3.0f)));
-            const int h = static_cast<int>(std::lround(g_rcCity.bottom - g_rcCity.top - P(3.0f)));
-            MoveWindow(g_edit, x, y, std::max(10, w), std::max(10, h), TRUE);
-            ShowWindow(g_edit, SW_SHOW);
-        } else {
-            ShowWindow(g_edit, SW_HIDE);
+            const float vpTop = P(kContentTopDip);
+            const float vpBottom = (g_clientH > 0 ? static_cast<float>(g_clientH) : 1.0e9f) - P(kFooterReserveDip);
+            visible = g_rcCity.top >= vpTop && g_rcCity.bottom <= vpBottom;
+            if (visible) {
+                const int x = static_cast<int>(std::lround(g_rcCity.left + P(1.5f)));
+                const int y = static_cast<int>(std::lround(g_rcCity.top + P(1.5f)));
+                const int w = static_cast<int>(std::lround(g_rcCity.right - g_rcCity.left - P(3.0f)));
+                const int h = static_cast<int>(std::lround(g_rcCity.bottom - g_rcCity.top - P(3.0f)));
+                MoveWindow(g_edit, x, y, std::max(10, w), std::max(10, h), TRUE);
+            }
         }
+        ShowWindow(g_edit, visible ? SW_SHOW : SW_HIDE);
     }
     if (g_edit2) {
         if (g_page == 4 && g_genericEditActive) {
@@ -1633,7 +1781,7 @@ inline void DrawDropdownList() {
 }
 
 inline void DrawPageTabs(const D2D1_COLOR_F& accent) {
-    static const wchar_t* kLabels[kPageCount] = {L"Основное", L"Модули", L"Монитор", L"Bluetooth", L"Буфер", L"Таймер", L"Остров"};
+    static const wchar_t* kLabels[kPageCount] = {L"Основное", L"Сцены", L"Монитор", L"Bluetooth", L"Буфер", L"DeskTimer"};
     for (int i = 0; i < kPageCount; ++i) {
         const D2D1_RECT_F& r = g_pageTabs[i];
         const bool active = (i == g_page);
@@ -1726,6 +1874,8 @@ inline void Paint(HWND hwnd) {
     GetClientRect(hwnd, &cr);
     const UINT cw = static_cast<UINT>(std::max<LONG>(1, cr.right - cr.left));
     const UINT ch = static_cast<UINT>(std::max<LONG>(1, cr.bottom - cr.top));
+    g_clientH = static_cast<int>(ch);
+    g_clientW = static_cast<int>(cw);
     if (!g_rt) {
         const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
             D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
@@ -1766,18 +1916,19 @@ inline void Paint(HWND hwnd) {
     DrawPageTabs(accent);
 
     if (g_page == 0) {
+    g_rt->PushAxisAlignedClip(D2D1::RectF(0.0f, P(kContentTopDip), W, H - P(kFooterReserveDip)), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     // ── Appearance card ─────────────────────────────────────────────────────
     DrawCard(g_rcCardAppearance);
     {
         const float lx = 42.0f;
-        DrawTxt(L"Оформление", g_fmtH2.Get(), Rc(lx, 94, 420, 116), C(kColText));
-        DrawTxt(L"Фон", g_fmtBodyMid.Get(), Rc(lx, 122, 250, 154), C(kColMuted));
+        DrawTxt(L"Оформление", g_fmtH2.Get(), MainRc(lx, 94, 420, 116), C(kColText));
+        DrawTxt(L"Фон", g_fmtBodyMid.Get(), MainRc(lx, 122, 250, 154), C(kColMuted));
         DrawSelectorField(g_rcBackdrop, kBackdrops[g_backdropIndex].label,
                           g_dropOpen == DropKind::Backdrop, g_hot == ID_BACKDROP_FIELD);
-        DrawTxt(L"Тема", g_fmtBodyMid.Get(), Rc(lx, 160, 250, 192), C(kColMuted));
+        DrawTxt(L"Тема", g_fmtBodyMid.Get(), MainRc(lx, 160, 250, 192), C(kColMuted));
         DrawSelectorField(g_rcTheme, kBaseThemes[g_themeIndex].label,
                           g_dropOpen == DropKind::Theme, g_hot == ID_THEME_FIELD);
-        DrawTxt(L"Цвет", g_fmtBodyMid.Get(), Rc(lx, 198, 200, 222), C(kColMuted));
+        DrawTxt(L"Цвет", g_fmtBodyMid.Get(), MainRc(lx, 198, 200, 222), C(kColMuted));
 
         for (int i = 0; i < kAccentCount; ++i) {
             const float cx = (g_swatches[i].left + g_swatches[i].right) * 0.5f;
@@ -1794,13 +1945,13 @@ inline void Paint(HWND hwnd) {
             }
         }
 
-        DrawTxt(L"Прозрачность", g_fmtBodyMid.Get(), Rc(lx, 240, 300, 262), C(kColMuted));
-        DrawTxt(std::to_wstring(g_opacity) + L"%", g_fmtBoldRight.Get(), Rc(320, 240, 426, 262), accent);
+        DrawTxt(L"Прозрачность", g_fmtBodyMid.Get(), MainRc(lx, 240, 300, 262), C(kColMuted));
+        DrawTxt(std::to_wstring(g_opacity) + L"%", g_fmtBoldRight.Get(), MainRc(320, 240, 426, 262), accent);
         DrawSlider(g_rcOpacity, g_opacity, ID_OPACITY, 40);
 
         // Стиль острова: the same styles as the right-click menu, with mini previews.
-        FillRectC(Rc(lx, 298, 426, 299), C(kColCardBorder));
-        DrawTxt(L"Стиль острова", g_fmtH2.Get(), Rc(lx, 302, 420, 324), C(kColText));
+        FillRectC(MainRc(lx, 298, 426, 299), C(kColCardBorder));
+        DrawTxt(L"Стиль острова", g_fmtH2.Get(), MainRc(lx, 302, 420, 324), C(kColText));
         for (int i = 0; i < kShapeCount; ++i) {
             const D2D1_RECT_F& card = g_shapeCards[i];
             const bool disabled = ShapeDisabled(i);
@@ -1843,40 +1994,40 @@ inline void Paint(HWND hwnd) {
     DrawCard(g_rcCardSystem);
     {
         const float lx = 42.0f;
-        DrawTxt(L"Система", g_fmtH2.Get(), Rc(lx, 410, 420, 432), C(kColText));
-        DrawTxt(L"Город (погода)", g_fmtBodyMid.Get(), Rc(lx, 438, 420, 458), C(kColMuted));
+        DrawTxt(L"Система", g_fmtH2.Get(), MainRc(lx, 410, 420, 432), C(kColText));
+        DrawTxt(L"Город (погода)", g_fmtBodyMid.Get(), MainRc(lx, 438, 420, 458), C(kColMuted));
 
         // Field backing for the native edit box.
         const bool editFocused = g_edit && GetFocus() == g_edit;
         FillRRect(g_rcCity, P(9.0f), C(kColField));
         StrokeRRect(g_rcCity, P(9.0f), editFocused ? accent : C(kColFieldBorder), editFocused ? P(1.6f) : std::max(1.0f, P(1.0f)));
 
-        DrawTxt(L"Громкость системы", g_fmtBodyMid.Get(), Rc(lx, 492, 320, 514), C(kColMuted));
-        DrawTxt(std::to_wstring(g_volume) + L"%", g_fmtBoldRight.Get(), Rc(320, 492, 426, 514), accent);
+        DrawTxt(L"Громкость системы", g_fmtBodyMid.Get(), MainRc(lx, 492, 320, 514), C(kColMuted));
+        DrawTxt(std::to_wstring(g_volume) + L"%", g_fmtBoldRight.Get(), MainRc(320, 492, 426, 514), accent);
         DrawSlider(g_rcVolume, g_volume, ID_VOLUME, 0);
 
         // Topmost
         if (g_hot == ID_TOPMOST) FillRRect(g_rcTopmost, P(8.0f), C(kColField, 0.45f));
         DrawCheckbox(g_topmost, true, D2D1::RectF(g_rcTopmost.left + P(8), g_rcTopmost.top + P(5), g_rcTopmost.left + P(28), g_rcTopmost.top + P(25)), accent);
-        DrawTxt(L"Поверх всех окон", g_fmtBodyMid.Get(), Rc(72, 546, 424, 576), C(kColText));
+        DrawTxt(L"Поверх всех окон", g_fmtBodyMid.Get(), MainRc(72, 546, 424, 576), C(kColText));
 
         // Autostart
         if (g_hot == ID_AUTOSTART) FillRRect(g_rcAutostart, P(8.0f), C(kColField, 0.45f));
         DrawCheckbox(g_autostart, true, D2D1::RectF(g_rcAutostart.left + P(8), g_rcAutostart.top + P(5), g_rcAutostart.left + P(28), g_rcAutostart.top + P(25)), accent);
-        DrawTxt(L"Запускать с Windows", g_fmtBodyMid.Get(), Rc(72, 578, 424, 608), C(kColText));
+        DrawTxt(L"Запускать с Windows", g_fmtBodyMid.Get(), MainRc(72, 578, 424, 608), C(kColText));
     }
 
     // ── Tabs card ───────────────────────────────────────────────────────────
     DrawCard(g_rcCardTabs);
     {
-        DrawTxt(L"Вкладки и порядок", g_fmtH2.Get(), Rc(482, 94, 850, 116), C(kColText));
-        DrawTxt(L"Перетаскивайте строки или используйте стрелки", g_fmtSmallMid.Get(), Rc(482, 118, 858, 138), C(kColSubtle));
-        DrawTxt(L"Включение и отключение модулей — на вкладке «Модули»", g_fmtSmallMid.Get(), Rc(482, 140, 858, 160), C(kColMuted));
+        DrawTxt(L"Сцены и порядок", g_fmtH2.Get(), MainRc(482, 94, 850, 116), C(kColText));
+        DrawTxt(L"Перетаскивайте строки или используйте стрелки", g_fmtSmallMid.Get(), MainRc(482, 118, 858, 138), C(kColSubtle));
+        DrawTxt(L"Включение и отключение сцен — на вкладке «Сцены»", g_fmtSmallMid.Get(), MainRc(482, 140, 858, 160), C(kColMuted));
 
-        FillRectC(Rc(482, 188, 858, 189), C(kColCardBorder));
+        FillRectC(MainRc(482, 188, 858, 189), C(kColCardBorder));
 
         const bool dragging = g_dragRow >= 0 && g_dragMoved;
-        for (int i = 0; i < kRowCount; ++i) {
+        for (int i = 0; i < g_visibleRowCount; ++i) {
             const RowUi& row = g_rows[i];
             const TabRowDef* def = FindRowDef(row.kind);
             if (!def) continue;
@@ -1895,7 +2046,7 @@ inline void Paint(HWND hwnd) {
 
             // Up / down buttons.
             const bool upEnabled = i > 0;
-            const bool downEnabled = i + 1 < kRowCount;
+            const bool downEnabled = i + 1 < g_visibleRowCount;
             const bool upHot = upEnabled && g_hot == RowId(i, 2);
             const bool downHot = downEnabled && g_hot == RowId(i, 3);
             if (upHot) FillRRect(row.up, P(7.0f), C(kColFieldHover));
@@ -1907,9 +2058,12 @@ inline void Paint(HWND hwnd) {
             DrawChevron(ux, cy, P(4.5f), true, false, upEnabled ? (upHot ? accent : C(kColMuted)) : C(kColSubtle, 0.5f), std::max(1.5f, P(1.8f)));
             DrawChevron(dx, cy, P(4.5f), false, true, downEnabled ? (downHot ? accent : C(kColMuted)) : C(kColSubtle, 0.5f), std::max(1.5f, P(1.8f)));
 
-            if (i + 1 < kRowCount) {
+            if (i + 1 < g_visibleRowCount) {
                 FillRectC(D2D1::RectF(row.row.left + P(10), row.row.bottom - std::max(1.0f, P(1.0f)), row.row.right - P(10), row.row.bottom), C(kColCardBorder, 0.55f));
             }
+        }
+        if (g_visibleRowCount == 0) {
+            DrawTxt(L"Нет включённых сцен — включите их на вкладке «Сцены»", g_fmtSmallMid.Get(), MainRc(482, 204, 858, 228), C(kColMuted));
         }
 
         // Reset order button.
@@ -1920,12 +2074,81 @@ inline void Paint(HWND hwnd) {
                 D2D1::RectF(g_rcReset.left, g_rcReset.top, g_rcReset.right, g_rcReset.bottom),
                 resetHot ? accent : C(kColMuted));
     }
+
+    // ── Island settings card ────────────────────────────────────────────────
+    DrawCard(g_rcCardIsland);
+    {
+        const float lx = 482.0f;
+        DrawTxt(L"Настройки острова", g_fmtH2.Get(), MainRc(lx, 636, 860, 658), C(kColText));
+
+        DrawTxt(L"Режим отображения", g_fmtBodyMid.Get(), MainRc(lx, 662, 640, 696), C(kColMuted));
+        DrawSelectorField(g_rcIslandMode, EffectiveStripMode() ? L"Полоска" : L"Остров",
+                          g_dropOpen == DropKind::IslandMode, g_hot == ID_ISLAND_MODE_FIELD);
+
+        DrawTxt(L"Положение острова", g_fmtBodyMid.Get(), MainRc(lx, 700, 640, 734), C(kColMuted));
+        const std::wstring currentPos = GetStr(L"Appearance.Position", L"top-center");
+        std::wstring currentPosLabel = kIslandPositions[0].label;
+        for (int i = 0; i < kIslandPositionCount; ++i) {
+            if (_wcsicmp(kIslandPositions[i].id, currentPos.c_str()) == 0) {
+                currentPosLabel = kIslandPositions[i].label;
+                break;
+            }
+        }
+        DrawSelectorField(g_rcIslandPosition, currentPosLabel,
+                          g_dropOpen == DropKind::IslandPosition, g_hot == ID_ISLAND_POS_FIELD);
+
+        auto drawOffsetRow = [&](float y, const wchar_t* labelText, int value,
+                                 const D2D1_RECT_F& minusRect, const D2D1_RECT_F& plusRect,
+                                 int minusId, int plusId) {
+            DrawTxt(labelText, g_fmtBodyMid.Get(), MainRc(lx, y, 676, y + 34), C(kColMuted));
+            const bool minusHot = g_hot == minusId;
+            const bool plusHot = g_hot == plusId;
+            FillRRect(minusRect, P(8.0f), C(minusHot ? kColFieldHover : kColField));
+            StrokeRRect(minusRect, P(8.0f), minusHot ? accent : C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+            FillRRect(plusRect, P(8.0f), C(plusHot ? kColFieldHover : kColField));
+            StrokeRRect(plusRect, P(8.0f), plusHot ? accent : C(kColFieldBorder), std::max(1.0f, P(1.0f)));
+            DrawTxt(L"−", g_fmtBoldCenter.Get(), minusRect, minusHot ? accent : C(kColText));
+            DrawTxt(L"+", g_fmtBoldCenter.Get(), plusRect, plusHot ? accent : C(kColText));
+            DrawTxt(std::to_wstring(value), g_fmtBoldRight.Get(), MainRc(680, y, 778, y + 34), accent);
+        };
+        drawOffsetRow(738.0f, L"Отступ по горизонтали",
+                      std::clamp(GetInt(L"Appearance.OffsetX", 0), -600, 600),
+                      g_rcOffsetXMinus, g_rcOffsetXPlus, ID_OFFSET_X_MINUS, ID_OFFSET_X_PLUS);
+        drawOffsetRow(776.0f, L"Отступ от края по вертикали",
+                      std::clamp(GetInt(L"Appearance.OffsetY", 0), -200, 400),
+                      g_rcOffsetYMinus, g_rcOffsetYPlus, ID_OFFSET_Y_MINUS, ID_OFFSET_Y_PLUS);
+
+        DrawTxt(L"Режим и положение применяются сразу.",
+                g_fmtSmall.Get(), MainRc(lx, 811, 864, 827), C(kColSubtle));
+        DrawTxt(L"Сохранение — кнопкой «Сохранить».",
+                g_fmtSmall.Get(), MainRc(lx, 827, 864, 843), C(kColSubtle));
+        DrawTxt(L"X — сдвиг вправо/влево, Y — отступ сверху или снизу.",
+                g_fmtSmall.Get(), MainRc(lx, 843, 864, 859), C(kColSubtle));
+    }
+    g_rt->PopAxisAlignedClip();
+
+    // Vertical scrollbar when the window is shorter than the full content.
+    if (g_scrollMax > 0.0f) {
+        const float trackX = W - P(10.0f);
+        const float vpTop = P(kContentTopDip) + P(6.0f);
+        const float vpBottom = H - P(kFooterReserveDip) - P(6.0f);
+        const float trackH = std::max(P(20.0f), vpBottom - vpTop);
+        FillRRect(D2D1::RectF(trackX, vpTop, trackX + P(4.0f), vpTop + trackH), P(2.0f), C(kColFieldBorder, 0.55f));
+        const float visibleH = std::max(1.0f, H - P(kFooterReserveDip) - P(kContentTopDip));
+        const float contentH = std::max(1.0f, (kMainContentBottomDip - kContentTopDip) * g_scale);
+        const float thumbH = std::clamp(trackH * (visibleH / contentH), P(30.0f), trackH);
+        const float travel = std::max(1.0f, trackH - thumbH);
+        const float t = std::clamp(g_scrollY / g_scrollMax, 0.0f, 1.0f);
+        const float y0 = vpTop + travel * t;
+        FillRRect(D2D1::RectF(trackX, y0, trackX + P(4.0f), y0 + thumbH), P(2.0f), C(kColMuted, 0.85f));
+    }
     } else {
         DrawGenericPage(accent);
     }
 
     // ── Footer ──────────────────────────────────────────────────────────────
-    DrawTxt(L"Разработчик: DeskHunt", g_fmtSmallMid.Get(), Rc(24, 634, 400, 666), C(kColSubtle));
+    const float hDip = g_scale > 0.0f ? H / g_scale : 944.0f;
+    DrawTxt(L"Разработчик: DeskHunt", g_fmtSmallMid.Get(), Rc(24, hDip - 46, 400, hDip - 14), C(kColSubtle));
 
     {
         // Status: unsaved hint or the "saved" flash.
@@ -1940,7 +2163,7 @@ inline void Paint(HWND hwnd) {
             statusColor = C(kColMuted);
         }
         if (!status.empty()) {
-            DrawTxt(status, g_fmtSmallRight.Get(), Rc(400, 636, 596, 664), statusColor);
+            DrawTxt(status, g_fmtSmallRight.Get(), Rc(400, hDip - 44, 596, hDip - 16), statusColor);
         }
     }
 
@@ -1972,6 +2195,8 @@ inline void Paint(HWND hwnd) {
 inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_SIZE:
+            g_clientW = LOWORD(lParam);
+            g_clientH = HIWORD(lParam);
             if (g_rt) {
                 const UINT w = LOWORD(lParam), h = HIWORD(lParam);
                 if (w > 0 && h > 0) g_rt->Resize(D2D1::SizeU(w, h));
@@ -1979,6 +2204,16 @@ inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_edit) UpdateEditGeometry(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case WM_MOUSEWHEEL:
+            if (g_page == 0 && g_dropOpen == DropKind::None && g_scrollMax > 0.0f) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                g_scrollY = std::clamp(g_scrollY - (static_cast<float>(delta) / WHEEL_DELTA) * P(56.0f),
+                                       0.0f, g_scrollMax);
+                UpdateEditGeometry(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
         case WM_DPICHANGED: {
             const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
             if (suggested) {
@@ -2037,7 +2272,7 @@ inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 if (g_dragMoved) {
                     int target = 0;
-                    for (int i = 0; i < kRowCount; ++i) {
+                    for (int i = 0; i < g_visibleRowCount; ++i) {
                         const float mid = (g_rows[i].row.top + g_rows[i].row.bottom) * 0.5f;
                         if (static_cast<float>(y) >= mid) target = i;
                     }
@@ -2212,6 +2447,10 @@ inline void Open(HWND owner, void (*applyFn)()) {
     g_dragRow = -1;
     g_dropOpen = DropKind::None;
     g_page = 0;
+    g_scrollY = 0.0f;
+    g_scrollMax = 0.0f;
+    g_clientH = 0;
+    g_clientW = 0;
 
     UINT dpi = 96;
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -2223,7 +2462,7 @@ inline void Open(HWND owner, void (*applyFn)()) {
     const float sc = dpi / 96.0f;
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const DWORD exStyle = WS_EX_APPWINDOW;
-    RECT wr = {0, 0, static_cast<LONG>(std::lround(900 * sc)), static_cast<LONG>(std::lround(680 * sc))};
+    RECT wr = {0, 0, static_cast<LONG>(std::lround(900 * sc)), static_cast<LONG>(std::lround(944 * sc))};
     AdjustWindowRectEx(&wr, style, FALSE, exStyle);
     int winW = wr.right - wr.left, winH = wr.bottom - wr.top;
 
@@ -2233,13 +2472,23 @@ inline void Open(HWND owner, void (*applyFn)()) {
     mi.cbSize = sizeof(mi);
     if (mon && GetMonitorInfoW(mon, &mi)) {
         const RECT& wa = mi.rcWork;
-        px = wa.left + std::max<LONG>(0, (wa.right - wa.left - winW) / 2);
-        py = wa.top + std::max<LONG>(0, (wa.bottom - wa.top - winH) / 2);
+        const int workW = static_cast<int>(wa.right - wa.left);
+        const int workH = static_cast<int>(wa.bottom - wa.top);
+        if (winW > workW) winW = workW;
+        if (winH > workH) winH = workH;
+        px = wa.left + std::max(0, (workW - winW) / 2);
+        py = wa.top + std::max(0, (workH - winH) / 2);
     }
 
     g_wnd = CreateWindowExW(exStyle, kClass, L"DeskPulse — Настройки", style, px, py, winW, winH,
                             owner, nullptr, inst, nullptr);
     if (!g_wnd) return;
+    {
+        RECT cr{};
+        GetClientRect(g_wnd, &cr);
+        g_clientH = cr.bottom;
+        g_clientW = cr.right;
+    }
 
     g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, g_wnd, nullptr, inst, nullptr);
     if (g_edit) {

@@ -1,9 +1,9 @@
 ﻿; DeskPulse installer script for Inno Setup 6.7+
 ; Build with build_installer.bat (run from the project root) or:
-;   ISCC.exe /DAppVersion=1.2.4 installer\DeskPulse.iss
+;   ISCC.exe /DAppVersion=1.2.5 installer\DeskPulse.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.2.4"
+  #define AppVersion "1.2.5"
 #endif
 #ifndef StageDir
   #define StageDir "..\build\installer-stage"
