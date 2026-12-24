@@ -1,67 +1,117 @@
 # Подготовка и публикация релиза DeskPulse V.1
 
-## Готовый локальный релиз
+## Публичный релиз
 
-Релиз DeskPulse V.1 (внутренний номер `1.0.0`, тег `v1.0.0`) подготовлен
-локально в папке `release\`:
+Репозиторий проекта: <https://github.com/DeskHunt/DeskPulse>  
+Релиз: **DeskPulse V.1**, тег **`v1.0.0`**  
+Страница: <https://github.com/DeskHunt/DeskPulse/releases/tag/v1.0.0>
 
-- `DeskPulse-V.1\` — распакованный портативный релиз;
-- `DeskPulse-V.1-Release.zip` — тот же релиз одним архивом для загрузки на
-  GitHub Releases;
-- `DeskPulse-V.1-Release.zip.sha256.txt` — SHA-256 архива;
-- `DeskPulse-V.1-Release-notes.md` — готовый текст описания релиза.
+Новый релиз публикуется только после отдельного подтверждения пользователя.
+Предыдущие релизы и относящиеся к ним релизные теги удаляются также только
+после отдельного подтверждения. История Git, исходный код, ветка `main`,
+лицензии и уведомления об авторских правах не удаляются и не переписываются.
 
-Предыдущие релизы и их архивы в `release\` не изменяются до отдельного
-подтверждения пользователя.
+## Файлы релиза
+
+В разделе **Assets** релиза `v1.0.0` публикуются:
+
+- **`DeskPulse.exe`** — готовая автономная программа для Windows x64;
+- **`DeskPulse_Setup.exe`** — необязательный установщик Inno Setup;
+- **`DeskPulse-V1-Source.zip`** — архив исходного кода, ресурсов, установщика,
+  скриптов сборки и документации;
+- **`SHA256SUMS.txt`** — контрольные суммы SHA-256 всех перечисленных файлов
+  релиза.
+
+`DeskPulse.exe` — основной файл для пользователя. `DeskPulse_Setup.exe`
+собирается из `installer\DeskPulse.iss` и необязателен для портативного
+запуска.
+
+### Локальные файлы
+
+В папке `release\`:
+
+- `DeskPulse-V.1\` — распакованный портативный комплект с `DeskPulse.exe`,
+  документацией и `SHA256SUMS.txt` для файлов комплекта;
+- `DeskPulse-V1-Source.zip` — архив исходного кода;
+- `DeskPulse_Setup.exe` — необязательный установщик;
+- `SHA256SUMS.txt` — контрольные суммы опубликованных файлов релиза;
+- `DeskPulse-V.1-Release-notes.md` — описание релиза для GitHub Releases.
+
+Состав `DeskPulse-V1-Source.zip` (корневая папка `DeskPulse-V1-Source/`):
+
+- `src\` — полный исходный код;
+- `resources\` — иконки, ресурсы, `DeskPulse.ico`, шаблоны `.rc.in` и
+  `DeskPulseVersion.h.in`;
+- `installer\` — скрипт Inno Setup и изображения мастера;
+- `docs\` — `MEDIA-COMPATIBILITY.md`, `PUBLISHING.md`;
+- `.github\` — необязательные CI-workflow;
+- `CMakeLists.txt`, `build_cmd.bat`, `build_installer.bat`, `.gitignore`;
+- `README.md`, `INSTALL.md`, `CHANGELOG.md`, `LICENSE`,
+  `THIRD-PARTY-NOTICES.txt`.
+
+В архив не входят `build`, `dist`, `release`, `.git`, временные и отладочные
+файлы, вспомогательные Python-скрипты и скриншоты.
 
 Состав `DeskPulse-V.1\`:
 
-- **`DeskPulse.exe`** — автономный одиночный файл (основной и единственный
-  исполняемый файл портативного набора; статически слинкованная среда
+- `DeskPulse.exe` — автономный одиночный файл (статически слинкованная среда
   выполнения MSVC, встроенные иконки сервисов, версия файла `1.0.0.0`);
 - `README.md`, `INSTALL.md`, `CHANGELOG.md`, `LICENSE`,
   `THIRD-PARTY-NOTICES.txt`;
 - `docs\MEDIA-COMPATIBILITY.md`, `docs\PUBLISHING.md`;
-- `Source\` — исходный код, ресурсы, иконки сервисов, необязательный
-  Inno-скрипт, скрипты сборки и документация (без `build`, `dist`, `release`,
-  временных файлов, вспомогательных Python-скриптов и скриншотов);
-- `SHA256SUMS.txt` — контрольные суммы всех файлов релиза (кроме самого файла
-  сумм).
+- `Source\` — исходный код и материалы для сборки;
+- `SHA256SUMS.txt` — контрольные суммы всех файлов комплекта (кроме самого
+  файла сумм).
 
-`DeskPulse_Setup.exe` в основной портативный набор V.1 не входит. Он остаётся
-необязательным и собирается только явной командой
-`build_installer.bat --with-installer` (или при
-`DESKPULSE_WITH_INSTALLER=1`). При сборке установщика версия берётся из
-`CMakeLists.txt` (`project(DeskPulse VERSION 1.0.0)`), а отображаемое имя
-установщика — `DeskPulse V.1` (`installer\DeskPulse.iss`).
+### Формат SHA256SUMS.txt
+
+Файл `SHA256SUMS.txt` в корне релиза содержит по одной строке на каждый
+опубликованный файл в формате:
+
+```
+<SHA-256 заглавными буквами>  <имя файла>
+```
+
+Проверка на Windows:
+
+```bat
+certutil -hashfile DeskPulse.exe SHA256
+```
+
+Проверка в PowerShell:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\DeskPulse.exe
+```
 
 ## Публикация на GitHub
 
-Репозиторий проекта: <https://github.com/DeskHunt/DeskPulse>  
-Новый релиз: `DeskPulse V.1`, тег `v1.0.0`.
+Команды выполняются только после подтверждения пользователя.
 
-**Перед публикацией необходимо отдельное подтверждение пользователя.**
-До него нельзя выполнять push, создавать теги/релизы или удалять старые
-релизы и теги.
-
-Порядок после подтверждения:
-
-1. Показать пользователю инвентаризацию старых релизов, черновиков, тегов и
-   вложений (получается через `gh api` только на чтение).
-2. После отдельного подтверждения удалить старые релизы и относящиеся к ним
-   релизные теги; не удалять репозиторий, ветку `main`, технические теги
-   неизвестного назначения и историю коммитов.
-3. Закоммитить и отправить (`push`) подготовленные изменения V.1, создать
-   тег `v1.0.0`.
-4. Создать релиз из локального комплекта:
+Создание релиза (если он ещё не создан):
 
 ```bat
 gh release create v1.0.0 ^
   release\DeskPulse-V.1\DeskPulse.exe ^
-  release\DeskPulse-V.1-Release.zip ^
-  release\DeskPulse-V.1-Release.zip.sha256.txt ^
-  release\DeskPulse-V.1\SHA256SUMS.txt ^
+  release\DeskPulse_Setup.exe ^
+  release\DeskPulse-V1-Source.zip ^
+  release\SHA256SUMS.txt ^
   --repo DeskHunt/DeskPulse --title "DeskPulse V.1" ^
+  --notes-file release\DeskPulse-V.1-Release-notes.md --latest
+```
+
+Обновление файлов и описания уже созданного релиза `v1.0.0`:
+
+```bat
+gh release upload v1.0.0 ^
+  release\DeskPulse-V.1\DeskPulse.exe ^
+  release\DeskPulse_Setup.exe ^
+  release\DeskPulse-V1-Source.zip ^
+  release\SHA256SUMS.txt ^
+  --repo DeskHunt/DeskPulse --clobber
+
+gh release edit v1.0.0 --repo DeskHunt/DeskPulse ^
+  --title "DeskPulse V.1" ^
   --notes-file release\DeskPulse-V.1-Release-notes.md
 ```
 
@@ -69,79 +119,26 @@ gh release create v1.0.0 ^
 
 ```bat
 gh release view v1.0.0 --repo DeskHunt/DeskPulse
-gh release download v1.0.0 --repo DeskHunt/DeskPulse --pattern "DeskPulse.exe"
+gh release download v1.0.0 --repo DeskHunt/DeskPulse --dir verify --clobber
 ```
 
-Основные ассеты релиза:
-
-- `DeskPulse.exe` — главный файл для пользователя;
-- `DeskPulse-V.1-Release.zip` — полный портативный набор с документацией и
-  исходниками;
-- `DeskPulse-V.1-Release.zip.sha256.txt` — SHA-256 архива;
-- `SHA256SUMS.txt` — контрольные суммы файлов распакованного релиза.
-
-В исходном комплекте также лежат `.github/workflows/build.yml` и
-`release.yml` для CI-сборки в GitHub Actions. Локальный релиз V.1
-публикуется через `gh release create`; CI не должен публиковать старые
-артефакты.
+Контрольные суммы скачанных файлов должны совпадать с локальными и с
+опубликованным `SHA256SUMS.txt`; файл `DeskPulse.exe` должен скачиваться по
+публичной ссылке без авторизации.
 
 ## Шаблон описания релиза
 
-```markdown
-# DeskPulse V.1
+Описание релиза должно содержать:
 
-DeskPulse — единый центр управления рабочим пространством Windows: восемь
-самостоятельных сцен в компактном интерфейсе Dynamic Island.
+- краткое описание DeskPulse;
+- основные возможности и список восьми сцен;
+- системные требования (Windows 10 x64 1809 / 17763+ или Windows 11 x64;
+  без администратора, Visual C++ Redistributable и DLL);
+- инструкцию скачивания и запуска;
+- список файлов в Assets и контрольные суммы SHA-256;
+- ссылки на `README.md`, `INSTALL.md` и `docs/MEDIA-COMPATIBILITY.md`.
 
-## Скачивание и запуск
-
-1. Скачайте `DeskPulse.exe` (или полный архив `DeskPulse-V.1-Release.zip`).
-2. Поместите файл в удобную постоянную папку.
-3. Запустите `DeskPulse.exe` двойным щелчком.
-
-Установка, права администратора, Visual C++ Redistributable и дополнительные
-DLL не требуются. Поддерживаются Windows 10 x64 (1809 / сборка 17763 или
-новее) и Windows 11 x64. Настройки и пользовательские данные хранятся в
-`%APPDATA%\DeskPulse` и сохраняются при замене EXE.
-
-## Что нового в DeskPulse V.1
-
-- Восемь самостоятельных сцен: Watch, Volume, System Monitor, Bluetooth,
-  Calendar / Weather, DeskTimer, Files, Clipboard. Watch — сцена по
-  умолчанию, когда нет активного медиаплеера.
-- Media Control автоматически показывается при активной медиасессии и снова
-  уступает место Watch после её завершения.
-- Volume: клик по шкале и перетаскивание ползунка без переключения сцены и
-  смещения острова; Mute / Unmute и смена устройства вывода; изменения с
-  клавиатуры, мультимедийных клавиш и системных средств Windows отражаются в
-  сцене.
-- Calendar / Weather объединены в одну сцену с переключением между погодой и
-  календарём по нажатию на карточку.
-- Files и Clipboard — независимые сцены; отключение сцены не удаляет её
-  настройки и данные, история Clipboard сохраняется на диске.
-- Единый порядок сцен: включение и отключение, перетаскивание и стрелки,
-  возврат сцены на сохранённое место, сохранение после перезапуска.
-- Полностью переработанное окно настроек из десяти вкладок: «Основное»,
-  «Сцены», Watch, Volume, System Monitor, Bluetooth, Calendar / Weather,
-  DeskTimer, Files, Clipboard. На «Основном» — «Оформление», «Стиль острова»,
-  «Система», «Информация о программе», «Сцены и порядок», «Настройки
-  острова». Есть живой предпросмотр, сохранение и закрытие с отменой
-  несохранённых изменений.
-- Безопасная миграция существующих настроек с резервной копией
-  `config.ini.pre-v1.backup`: тема, оформление, положение острова, громкость,
-  Bluetooth, таймер, город погоды, Files и Clipboard сохраняются.
-
-## Файлы релиза
-
-- `DeskPulse.exe` — автономная программа, версия файла 1.0.0.0;
-- `DeskPulse-V.1-Release.zip` — полный портативный набор с документацией и
-  исходниками;
-- `SHA256SUMS.txt` и `DeskPulse-V.1-Release.zip.sha256.txt` — контрольные
-  суммы SHA-256.
-
-Подробная инструкция — в `INSTALL.md`, совместимость медиаисточников — в
-`docs/MEDIA-COMPATIBILITY.md`.
-```
+Готовый текст хранится в `release\DeskPulse-V.1-Release-notes.md`.
 
 ## Сборка вручную
 
@@ -151,7 +148,7 @@ DLL не требуются. Поддерживаются Windows 10 x64 (1809 /
 ```bat
 build_cmd.bat                         :: build\Release\DeskPulse.exe (статический CRT)
 build_installer.bat                   :: dist\DeskPulse.exe + SHA-256
-build_installer.bat --with-installer  :: + необязательный dist\DeskPulse_Setup.exe
+build_installer.bat --with-installer  :: + dist\DeskPulse_Setup.exe
 ```
 
 `build_installer.bat`:
@@ -178,12 +175,16 @@ build_installer.bat --with-installer  :: + необязательный dist\Des
 
 ## Проверка перед публикацией
 
+- В ветке `main` присутствуют все необходимые файлы: исходный код, ресурсы,
+  `CMakeLists.txt`, скрипты сборки, файлы установщика, документация,
+  `LICENSE` и `THIRD-PARTY-NOTICES.txt`; временные файлы и сборки не
+  загружаются.
 - `dist\DeskPulse.exe` запускается из пустой папки без DLL и исходников;
   `dumpbin /dependents` не содержит `VCRUNTIME140*`, `MSVCP140*`, `ucrtbase`.
 - Версия EXE: FileVersion `1.0.0.0`, ProductVersion `1.0.0`; иконка DeskPulse
   и встроенные RCDATA-иконки сервисов присутствуют.
-- В основном наборе публикации нет `DeskPulse_Setup.exe`; при необходимости он
-  собирается флагом `--with-installer` и не попадает в `DeskPulse-V.1\`.
+- `DeskPulse_Setup.exe` собран из `installer\DeskPulse.iss`, имеет версию
+  `1.0.0.0` / ProductVersion `1.0.0`.
 - Окно настроек: 10 вкладок («Основное», «Сцены», Watch, Volume, System
   Monitor, Bluetooth, Calendar / Weather, DeskTimer, Files, Clipboard);
   на «Основном» — все шесть блоков; «Информация о программе» показывает
@@ -212,8 +213,8 @@ build_installer.bat --with-installer  :: + необязательный dist\Des
   данные сохраняются; повторный запуск не перезаписывает изменения
   пользователя и резервную копию. При ошибке сохранения конфигурация
   восстанавливается из резервной копии.
-- `SHA256SUMS.txt` внутри `release\DeskPulse-V.1\` соответствует файлам
-  релиза; SHA-256 архива — в `DeskPulse-V.1-Release.zip.sha256.txt`.
+- `SHA256SUMS.txt` релиза соответствует скачанным из GitHub файлам; в релизе
+  нет старых сборок; `DeskPulse.exe` скачивается без авторизации.
 - Известные ограничения проверки перечислены в отчёте о тестировании и
   `docs\MEDIA-COMPATIBILITY.md` (в частности, полный прогон модулей и
   дробные DPI в V.1 не повторялись).
