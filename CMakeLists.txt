@@ -1,6 +1,7 @@
 ﻿cmake_minimum_required(VERSION 3.20)
-project(DeskPulse VERSION 1.0.0 LANGUAGES CXX RC)
-set(DESKPULSE_RELEASE_NAME "V.1")
+project(DeskPulse VERSION 1.1.1 LANGUAGES CXX RC)
+set(DESKPULSE_RELEASE_NAME "V.1.1.1")
+set(DESKPULSE_OFFICIAL_REPO "DeskHunt/DeskPulse")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,10 +28,28 @@ configure_file(
     @ONLY
 )
 
+# Temporary install helper. It is built first, copied to a fixed path and
+# embedded into DeskPulse.exe as RCDATA; it is extracted only when the user
+# confirms an update installation.
+add_executable(DeskPulseUpdater WIN32
+    src/updater_helper.cpp
+)
+target_include_directories(DeskPulseUpdater PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(DeskPulseUpdater PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+if (MSVC)
+    target_compile_options(DeskPulseUpdater PRIVATE /W3 /EHsc /permissive- /Zc:__cplusplus /utf-8)
+    target_compile_definitions(DeskPulseUpdater PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+target_link_libraries(DeskPulseUpdater PRIVATE bcrypt version shell32 advapi32)
+add_custom_command(TARGET DeskPulseUpdater POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:DeskPulseUpdater>" "${CMAKE_CURRENT_BINARY_DIR}/DeskPulseUpdater-embedded.exe"
+)
+
 add_executable(DeskPulse WIN32
     src/island.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/DeskPulse.rc"
 )
+add_dependencies(DeskPulse DeskPulseUpdater)
 
 target_include_directories(DeskPulse PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}")
 
@@ -60,6 +79,7 @@ target_link_libraries(DeskPulse PRIVATE
     windowscodecs
     setupapi
     winhttp
+    bcrypt
     pdh
     winmm
     crypt32
@@ -77,3 +97,17 @@ set_target_properties(DeskPulse PROPERTIES
     WIN32_EXECUTABLE TRUE
     OUTPUT_NAME "DeskPulse"
 )
+
+# Pure-logic unit tests (no network, no UI). Not part of the portable EXE.
+option(DESKPULSE_BUILD_TESTS "Build DeskPulse core unit tests" ON)
+if (DESKPULSE_BUILD_TESTS)
+    add_executable(DeskPulseCoreTests tests/test_core.cpp)
+    target_include_directories(DeskPulseCoreTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(DeskPulseCoreTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if (MSVC)
+        target_compile_options(DeskPulseCoreTests PRIVATE /W3 /EHsc /permissive- /Zc:__cplusplus /utf-8)
+        target_compile_definitions(DeskPulseCoreTests PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+    enable_testing()
+    add_test(NAME DeskPulseCoreTests COMMAND DeskPulseCoreTests)
+endif()

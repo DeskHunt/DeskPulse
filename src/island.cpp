@@ -97,6 +97,8 @@
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <winrt/Windows.Devices.Power.h>
+#include <winrt/Windows.System.Power.h>
 
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
@@ -105,9 +107,20 @@ using namespace std::chrono_literals;
 #include "autostart.h"
 #include "tray.h"
 #include "settings_ui.h"
+#include "scene_registry.h"
+#include "srm.h"
+#include "battery_alert.h"
 #include "audio_scene.h"
+#include "monitor_layout.h"
+
+namespace Srm = DeskPulse::Srm;
+namespace BattAlert = DeskPulse::BatteryAlert;
 #include "automation.h"
 #include "../resources/media_icon_ids.h"
+
+// Defined near the bottom of this file (Standalone/WhTool section); declared
+// here at global scope so helpers inside the anonymous namespace can call it.
+void WhTool_ModSettingsChanged();
 
 namespace SharedJson {
 inline std::wstring FromUtf8(const std::string& s) {
@@ -7459,6 +7472,7 @@ constexpr UINT WM_APP_APPLY_BACKDROP = WM_APP + 0x448;
 // every instance reload the saved config (after Save or Cancel in Settings).
 constexpr ULONG_PTR kSettingCopyDataMagic = 0x44505350;  // 'DPSP'
 constexpr UINT WM_APP_RELOAD_SETTINGS = WM_APP + 0x451;
+constexpr UINT WM_APP_EXIT_FOR_UPDATE = WM_APP + 0x461;  // updater helper: close every DeskPulse instance
 constexpr UINT WM_APP_CLIPBOARD_READY = WM_APP + 0x44B;  // lParam: new ClipPayload* from the copy worker
 constexpr int ID_HIDE_SHOW_HOTKEY = 1;
 constexpr int ID_LOOKUP_HOTKEY = 2;
@@ -7602,9 +7616,9 @@ namespace ImmersiveLayout {
     constexpr float kSpringStiffness = 190.0f;
     constexpr float kSpringDamping = 26.0f;   // ~critically damped: no wobble on line change
 }
-std::atomic<bool> g_immersiveLyrics{false};   // lyrics view requested
-std::atomic<bool> g_hoveredLyricsBtn{false};
-std::atomic<float> g_immersiveMixPub{0.0f};   // eased 0..1 mix, published by DrawMedia for hit tests
+thread_local std::atomic<bool> g_immersiveLyrics{false};   // lyrics view requested on this overlay
+thread_local std::atomic<bool> g_hoveredLyricsBtn{false};
+thread_local std::atomic<float> g_immersiveMixPub{0.0f};   // eased 0..1 mix, published by DrawMedia for hit tests
 
 // Layout for the File Tray card (#33). Shared by DrawFileTrayDashboard and the
 // row hit test in OverlayWndProc for the same reason MediaLayout is shared.
@@ -7744,14 +7758,17 @@ namespace MediaPillLayout {
 // write is in progress; readers retry until they see the same even value twice.
 // The payload stays in relaxed atomics so there is no formal data race; the
 // seqlock counter is what provides consistency *across* the fields.
-std::atomic<unsigned> g_mediaHitSeq{0};
-std::atomic<float> g_mediaHitLeft{0.0f};
-std::atomic<float> g_mediaHitTop{0.0f};
-std::atomic<float> g_mediaHitRight{0.0f};
-std::atomic<float> g_mediaHitBottom{0.0f};
-std::atomic<float> g_mediaHitScale{1.0f};
-std::atomic<float> g_mediaHitTrim{0.0f};  // content px of lyrics panel to the right of the player
-std::atomic<unsigned long long> g_mediaHitStamp{0};
+// Per-overlay: each monitor's render thread publishes its own geometry and its
+// own window thread reads it back for hit-testing. Sharing these globals made
+// one monitor's (e.g. collapsed) frame misplace hit boxes on another monitor.
+thread_local std::atomic<unsigned> g_mediaHitSeq{0};
+thread_local std::atomic<float> g_mediaHitLeft{0.0f};
+thread_local std::atomic<float> g_mediaHitTop{0.0f};
+thread_local std::atomic<float> g_mediaHitRight{0.0f};
+thread_local std::atomic<float> g_mediaHitBottom{0.0f};
+thread_local std::atomic<float> g_mediaHitScale{1.0f};
+thread_local std::atomic<float> g_mediaHitTrim{0.0f};  // content px of lyrics panel to the right of the player
+thread_local std::atomic<unsigned long long> g_mediaHitStamp{0};
 
 struct MediaContentPoint {
     bool valid = false;
@@ -8001,7 +8018,9 @@ enum class SongIdAction {
 
 struct Settings {
     Position position = Position::TopCenter;
-    int targetMonitor = 0;
+    int targetMonitor = 0;              // legacy per-window target (kept for compatibility)
+    bool monitorSingle = false;         // Appearance.MonitorMode: false = all monitors, true = one
+    std::wstring monitorId;             // Appearance.MonitorId: stable system monitor id
     int offsetX = 0;
     int offsetY = 0;
     bool separateExpandedOffsetY = false;  // #83
@@ -8368,14 +8387,27 @@ struct BluetoothListedDevice {
     std::vector<std::wstring> ids;
 };
 
+// Severity of a wireless-device battery alert shown on the island.
+// Warning = first user-defined threshold, Low = 15% threshold, Critical = 5%
+// threshold (persists until charging is confirmed for that device).
+enum class BluetoothAlertLevel : uint8_t {
+    None = 0,
+    Warning = 1,
+    Low = 2,
+    Critical = 3,
+};
+
 struct BluetoothDeviceSnapshot {
     bool active = false;
     bool connected = true;   // true = just connected, false = just disconnected
     std::wstring deviceName;
     int batteryPercent = -1; // -1 = unknown/unavailable
     BluetoothDeviceCategory category = BluetoothDeviceCategory::Generic;
-    bool lowAlert = false;    // a low-battery warning rather than a connect / disconnect
-    double expiresAt = 0.0;
+    bool lowAlert = false;    // battery alert rather than a connect / disconnect toast
+    BluetoothAlertLevel alertLevel = BluetoothAlertLevel::None;
+    bool alertAcknowledged = false;  // Warning/Low acknowledged by hovering the island
+    int alertCount = 0;              // how many devices currently have an active alert
+    double expiresAt = 0.0;          // connection toast TTL only; alerts have no time limit
 };
 
 struct DiskUsageSnapshot {
@@ -8737,7 +8769,7 @@ struct LookupUiState {
     std::wstring clipboardQuery;    // clipboard suggestion captured when the panel opened
     HWND prevForeground = nullptr;  // window to hand focus back to
 };
-LookupUiState g_lookupUi;
+thread_local LookupUiState g_lookupUi;  // per-overlay Quick Lookup panel state
 
 enum class SongIdStatus {
     Listening,
@@ -8929,18 +8961,72 @@ Settings g_settings;
 // That keeps it deadlock-free even where a caller already owns g_stateMutex
 // (see WeatherThreadProc), because no path can ever take the two in the
 // opposite order.
+// ── Single-process multi-monitor context ─────────────────────────────────────
+// One process hosts one render thread + overlay window per visible monitor.
+// Application state, settings and background services are shared once for all
+// monitors; state that belongs to a specific overlay lives in t_overlay or in
+// the thread-local/static members below.
+struct OverlayContext {
+    HMONITOR monitor = nullptr;
+    int monitorIndex = 0;        // 1-based position in the sorted monitor cache
+    std::wstring stableId;       // stable system id of the monitor
+    bool primaryRole = false;    // owns app-wide input / clipboard / audio binding
+    HANDLE stopEvent = nullptr;  // per-overlay stop signal
+};
+thread_local OverlayContext* t_overlay = nullptr;
+inline bool IsOverlayThread() { return t_overlay != nullptr; }
+inline bool IsPrimaryOverlayThread() { return t_overlay && t_overlay->primaryRole; }
+thread_local std::shared_ptr<const Settings> t_overlaySettings;
+thread_local std::shared_ptr<const Settings> t_overlaySourceSettings;
+
+// Broadcast flag for the multi-overlay render threads. Every write of `true`
+// advances a global epoch; each render thread remembers the epoch it has
+// already consumed and therefore sees each change exactly once, without one
+// monitor stealing another monitor's dirty/force-full-paint notification.
+template <int Tag>
+class BroadcastFlagT {
+public:
+    BroadcastFlagT& operator=(bool value) {
+        if (value) epoch_.fetch_add(1, std::memory_order_relaxed);
+        else seen_ = epoch_.load(std::memory_order_relaxed);
+        return *this;
+    }
+    void store(bool value, std::memory_order = std::memory_order_seq_cst) { *this = value; }
+    bool load(std::memory_order = std::memory_order_seq_cst) const {
+        return epoch_.load(std::memory_order_relaxed) != seen_;
+    }
+    bool exchange(bool value, std::memory_order = std::memory_order_seq_cst) {
+        const uint64_t e = epoch_.load(std::memory_order_relaxed);
+        const bool was = e != seen_;
+        if (value) epoch_.fetch_add(1, std::memory_order_relaxed);
+        else seen_ = e;
+        return was;
+    }
+    operator bool() const { return load(); }
+private:
+    std::atomic<uint64_t> epoch_{1};
+    static inline thread_local uint64_t seen_ = 0;
+};
+using BroadcastFlag = BroadcastFlagT<0>;
+
 std::mutex g_settingsMutex;
 std::shared_ptr<const Settings> g_publishedSettings = std::make_shared<Settings>();
 
-std::shared_ptr<const Settings> CurrentSettings() {
+std::shared_ptr<const Settings> CurrentGlobalSettings() {
     std::lock_guard lock(g_settingsMutex);
     return g_publishedSettings;
+}
+
+std::shared_ptr<const Settings> CurrentSettings() {
+    if (t_overlay && t_overlaySettings) return t_overlaySettings;
+    return CurrentGlobalSettings();
 }
 
 // Returns a private copy of the current settings. Callers then read from the
 // copy for the rest of the frame, which also means a settings change landing
 // mid-frame can't tear a single render across two configurations.
 Settings GetSettingsCopy() {
+    if (t_overlay && t_overlaySettings) return *t_overlaySettings;
     std::lock_guard lock(g_settingsMutex);
     return g_settings;
 }
@@ -8949,16 +9035,109 @@ std::mutex g_stateMutex;
 SharedState g_state;
 std::atomic<uint64_t> g_artGenerationCounter = 0;
 
-HWND g_hwnd = nullptr;
+thread_local HWND g_hwnd = nullptr;
+// Registry of every live overlay window in this process. Background threads
+// use these helpers instead of a process-wide single HWND.
+std::mutex g_overlayRegistryMutex;
+std::vector<HWND> g_overlayRegistry;
+HWND g_primaryOverlayHwnd = nullptr;  // live overlay that owns app-wide input tasks
+
+std::vector<HWND> SnapshotOverlayHwnds() {
+    std::lock_guard lock(g_overlayRegistryMutex);
+    return g_overlayRegistry;
+}
+bool IsOverlayWindow(HWND hwnd) {
+    if (!hwnd) return false;
+    std::lock_guard lock(g_overlayRegistryMutex);
+    return std::find(g_overlayRegistry.begin(), g_overlayRegistry.end(), hwnd) != g_overlayRegistry.end();
+}
+HWND PrimaryOverlayHwnd() {
+    std::lock_guard lock(g_overlayRegistryMutex);
+    return g_primaryOverlayHwnd;
+}
+HWND AnyOverlayHwnd() {
+    std::lock_guard lock(g_overlayRegistryMutex);
+    if (g_primaryOverlayHwnd) return g_primaryOverlayHwnd;
+    return g_overlayRegistry.empty() ? nullptr : g_overlayRegistry.front();
+}
+bool IsPrimaryOverlayHwnd(HWND hwnd) {
+    std::lock_guard lock(g_overlayRegistryMutex);
+    return hwnd && hwnd == g_primaryOverlayHwnd;
+}
+HWND RegisterOverlayWindow(HWND hwnd, bool primaryRole = false) {
+    HWND previousPrimary = nullptr;
+    {
+        std::lock_guard lock(g_overlayRegistryMutex);
+        if (std::find(g_overlayRegistry.begin(), g_overlayRegistry.end(), hwnd) == g_overlayRegistry.end()) {
+            g_overlayRegistry.push_back(hwnd);
+        }
+        if (primaryRole || !g_primaryOverlayHwnd || !IsWindow(g_primaryOverlayHwnd)) {
+            previousPrimary = g_primaryOverlayHwnd;
+            g_primaryOverlayHwnd = hwnd;
+        }
+    }
+    return previousPrimary;
+}
+void UnregisterOverlayWindow(HWND hwnd) {
+    std::lock_guard lock(g_overlayRegistryMutex);
+    g_overlayRegistry.erase(std::remove(g_overlayRegistry.begin(), g_overlayRegistry.end(), hwnd),
+                            g_overlayRegistry.end());
+    if (g_primaryOverlayHwnd == hwnd) {
+        g_primaryOverlayHwnd = g_overlayRegistry.empty() ? nullptr : g_overlayRegistry.front();
+    }
+}
+void PostToOverlays(UINT msg, WPARAM wParam = 0, LPARAM lParam = 0) {
+    for (HWND h : SnapshotOverlayHwnds()) {
+        if (h && IsWindow(h)) PostMessageW(h, msg, wParam, lParam);
+    }
+}
+// Screen-space pill rectangles published by each render thread, used by the
+// keyboard/mouse hook thread to route wheel events to the island under the
+// cursor across all monitors.
+std::mutex g_overlayHitMutex;
+std::vector<std::pair<HWND, RECT>> g_overlayHitRects;
+void UpdateOverlayHitRect(HWND hwnd, const RECT& rect) {
+    std::lock_guard lock(g_overlayHitMutex);
+    for (auto& entry : g_overlayHitRects) {
+        if (entry.first == hwnd) { entry.second = rect; return; }
+    }
+    g_overlayHitRects.emplace_back(hwnd, rect);
+}
+void RemoveOverlayHitRect(HWND hwnd) {
+    std::lock_guard lock(g_overlayHitMutex);
+    g_overlayHitRects.erase(std::remove_if(g_overlayHitRects.begin(), g_overlayHitRects.end(),
+                                           [&](const auto& e) { return e.first == hwnd; }),
+                            g_overlayHitRects.end());
+}
+HWND OverlayAtPillPoint(POINT pt) {
+    std::lock_guard lock(g_overlayHitMutex);
+    for (const auto& entry : g_overlayHitRects) {
+        if (entry.first && IsWindow(entry.first) && IsWindowVisible(entry.first) &&
+            !(GetWindowLongPtrW(entry.first, GWL_EXSTYLE) & WS_EX_TRANSPARENT) &&
+            PtInRect(&entry.second, pt)) {
+            return entry.first;
+        }
+    }
+    return nullptr;
+}
 std::atomic<double> g_ignoreClipboardUntil{0.0};
 std::atomic<DWORD> g_ownClipboardSeq{0}; // Skip changes made by the mod.
 std::atomic<DWORD> g_lastCapturedClipSeq{0}; // Clipboard sequence already added (one event per copy).
 HANDLE g_stopEvent = nullptr;
+DWORD g_mainThreadId = 0;  // process main (UI) thread, quits when asked by the updater helper
 HANDLE g_settingsChangedEvent = nullptr;
-HANDLE g_renderThread = nullptr;
+HANDLE g_renderThread = nullptr;      // overlay manager / legacy single-render slot
+HANDLE g_overlayManagerThread = nullptr;
+HANDLE g_overlayManagerEvent = nullptr;
 HANDLE g_mediaThread = nullptr;
 HANDLE g_audioThread = nullptr;
 HANDLE g_audioSceneThread = nullptr;
+HANDLE g_audioRefreshEvent = nullptr;          // wakes the AudioScene worker on demand
+std::atomic<int> g_audioSceneVisibleCount{0};  // overlay windows showing the Volume scene
+HANDLE g_sysMonitorThread = nullptr;           // System Monitor sampling worker (off the UI thread)
+HANDLE g_sysMonitorWake = nullptr;             // wakes it when visibility/refresh settings change
+std::atomic<int> g_sysMonitorVisibleCount{0};  // overlay windows showing System Monitor
+std::atomic<int> g_sysMonitorLegacyRefreshMs{1000};
 std::atomic<unsigned> g_weatherRevision{0};
 HANDLE g_weatherThread = nullptr;
 HANDLE g_lyricsThread = nullptr;
@@ -8976,6 +9155,7 @@ HWINEVENTHOOK g_toastShowHook = nullptr;
 HANDLE g_bluetoothThread = nullptr;
 std::atomic<bool> g_running = false;
 std::atomic<int> g_selectedSceneKind{static_cast<int>(TabKind::Watch)};
+std::atomic<bool> g_overlaySceneInitialized{false};  // seed selected scene once per process, keep across overlay restarts
 std::atomic<bool> g_mediaPlanContext{false};
 // User-chosen dashboard scene (TabKind as int; -1 = not read from config yet).
 // Automatic/transient scenes never overwrite it.
@@ -8995,16 +9175,16 @@ std::atomic<int> g_lyricsEffectiveOffsetBtMs{0};      // Bluetooth output: setti
 // VolumeNotifyClient) so the Bluetooth watcher, which comes earlier in the file, can set it.
 std::atomic<bool> g_volumeEndpointStale{true};
 std::atomic<bool> g_micEndpointStale{true};  // default microphone needs (re)binding
-std::atomic<bool> g_layoutDirty = true;
+BroadcastFlagT<0> g_layoutDirty;  // broadcast dirty flag (each overlay consumes once)
 // Set whenever the layered surface may no longer match what the renderer thinks is on it
 // (park/unpark, fullscreen toggles, display or DPI changes). The next Render() then repaints
 // the whole stage instead of only the dirty rect, so no stale pixels survive.
-std::atomic<bool> g_forceFullPaint = true;
-std::atomic<bool> g_clickExpanded = false;
-std::atomic<int> g_pressedMediaButton = -1;
-std::atomic<int> g_hoveredMediaButton = -1;
-std::atomic<unsigned> g_skipTriggerPrev{0};  // bumped on click, the render thread plays the prev button's animation
-std::atomic<unsigned> g_skipTriggerNext{0};  // same for the next button
+BroadcastFlagT<1> g_forceFullPaint;
+thread_local std::atomic<bool> g_clickExpanded{false};
+thread_local std::atomic<int> g_pressedMediaButton{-1};
+thread_local std::atomic<int> g_hoveredMediaButton{-1};
+thread_local std::atomic<unsigned> g_skipTriggerPrev{0};  // bumped on click, this overlay plays prev animation
+thread_local std::atomic<unsigned> g_skipTriggerNext{0};  // same for the next button
 
 // Media source selection (source dock + right-click submenu).
 std::mutex g_mediaSourceMutex;                     // leaf lock for the two strings below
@@ -9024,10 +9204,10 @@ std::atomic<bool> g_mediaCanPlayPause{false};
 std::atomic<bool> g_mediaCanNext{false};
 std::atomic<bool> g_mediaCanPrev{false};
 std::atomic<bool> g_mediaCanSeek{false};
-std::atomic<int> g_hoveredSourceSlot{-1};
-std::atomic<int> g_pressedSourceSlot{-1};
-std::atomic<int> g_hoveredFileTrayRow = -1;  // row index under the cursor on the File Tray card
-std::atomic<int> g_hoveredFileTrayAction = -1;  // -2 = bin, -3 = paste, -4 = previous page, -5 = next page
+thread_local std::atomic<int> g_hoveredSourceSlot{-1};
+thread_local std::atomic<int> g_pressedSourceSlot{-1};
+thread_local std::atomic<int> g_hoveredFileTrayRow = -1;  // row under the cursor on this overlay's File Tray card
+thread_local std::atomic<int> g_hoveredFileTrayAction = -1;  // -2 = bin, -3 = paste, -4 = previous page, -5 = next page
 std::atomic<int> g_fileTrayScroll{0};           // index of the first visible row (newest-first order)
 std::atomic<bool> g_fileTrayPagerOn{true};      // Modules.FileTrayNavigation: pager shown
 std::atomic<bool> g_fileTrayWheelOn{false};     // Modules.FileTrayNavigation: wheel scroll + scrollbar
@@ -9039,14 +9219,14 @@ bool g_trayStatusError = false;
 std::atomic<bool> g_trayHotkeyActive{false};    // Ctrl+C/Ctrl+V belong to File Tray only while it is open
 // Clipboard tab (window thread).
 std::atomic<int> g_clipFirst{0};          // the first entry shown (the wheel scrolls the list)
-std::atomic<int> g_clipHoverRow{-1};      // shown row under the mouse
-std::atomic<int> g_clipHoverAction{-1}; // 2 = remove row, -2 = clear selection
+thread_local std::atomic<int> g_clipHoverRow{-1};      // shown row under the mouse on this overlay
+thread_local std::atomic<int> g_clipHoverAction{-1}; // 2 = remove row, -2 = clear selection
 std::atomic<uint64_t> g_clipFlashId{0};   // the entry just copied again: its row says "Copied"
 std::atomic<double> g_clipFlashUntil{0.0};
 std::vector<ClipRow> g_clipRows;          // the list itself, newest first (g_stateMutex)
 std::atomic<bool> g_clipHistoryReady{false};  // startup history read finished; later re-enables reload from disk
-std::atomic<bool> g_trayDragOver{false};      // a file drag from outside is hovering the island
-std::atomic<bool> g_trayInternalDrag{false};  // a drag that started from the tray itself is running
+thread_local std::atomic<bool> g_trayDragOver{false};      // file drag hovering this overlay
+thread_local std::atomic<bool> g_trayInternalDrag{false};  // drag that started from this overlay's tray
 
 constexpr UINT_PTR kClipHistoryTimerId = 0x4948;  // "IH": a copy has settled, add it to the Clipboard tab
 HANDLE g_historyWake = nullptr;
@@ -9066,19 +9246,22 @@ void ApplyClipboardPayload(HWND hwnd, const ClipPayload& p);
 void DeleteClipPayload(ClipPayload* p);
 void WaitClipCopyThread();
 std::wstring HotkeyLabel(UINT modifiers, UINT vk);
-std::atomic<int> g_tabEdgeBump{0};            // +1 / -1: wheel or swipe pushed past the last / first tab
-std::atomic<double> g_tabLastPaintAt{0.0};    // last time the tab view painted a moving frame
-std::atomic<bool> g_tabAnimating{false};      // a tab transition is in motion (render loop paces frames for it)
-bool g_oleInitialized = false;
-std::atomic<bool> g_scrubbing = false;           // true while press-dragging the media timeline scrubber
-std::atomic<float> g_scrubDragFraction = 0.0f;   // live 0..1 drag position while g_scrubbing is true
-std::atomic<double> g_lastLiveSeekTime = 0.0;    // legacy field kept for compatibility (no live seeks now)
+thread_local std::atomic<int> g_tabEdgeBump{0};            // +1 / -1: wheel or swipe pushed past the last / first tab
+thread_local std::atomic<double> g_tabLastPaintAt{0.0};    // last time this overlay painted a moving tab frame
+thread_local std::atomic<bool> g_tabAnimating{false};      // a tab transition is in motion on this overlay
+thread_local bool g_oleInitialized = false;
+thread_local std::atomic<bool> g_scrubbing = false;           // true while press-dragging the media timeline scrubber
+thread_local std::atomic<float> g_scrubDragFraction = 0.0f;   // live 0..1 drag position while g_scrubbing is true
+thread_local std::atomic<double> g_lastLiveSeekTime = 0.0;    // legacy field kept for compatibility (no live seeks now)
 // Seek is committed once on release, serialized and verified against the real
 // timeline; while it is in flight the UI shows the pending fraction without
 // treating it as confirmed progress.
 std::atomic<uint64_t> g_seekRequestGen{0};
 std::atomic<bool> g_seekInFlight{false};
 std::atomic<float> g_seekPendingFraction{0.0f};
+// True from scrubber press until the release seek has been queued; keeps the
+// periodic media poll from overwriting the user's timeline interaction.
+std::atomic<bool> g_mediaUserScrubActive{false};
 std::mutex g_seekOpMutex;
 std::wstring MediaSeekKey(const std::wstring& aumid, const std::wstring& title, const std::wstring& artist) {
     return aumid + L"\n" + title + L"\n" + artist;
@@ -9095,8 +9278,12 @@ void ClearMediaSeekUnsupported(const std::wstring& key) {
     std::lock_guard lock(g_mediaSourceMutex);
     if (g_seekUnsupportedKey == key) g_seekUnsupportedKey.clear();
 }
-std::atomic<bool> g_volumeSceneDragging = false; // true while dragging the volume scene's slider
-std::atomic<double> g_lastVolumeSceneApply = 0.0; // throttle for live volume writes while dragging
+thread_local std::atomic<bool> g_volumeSceneDragging = false; // true while dragging this overlay's volume slider
+thread_local std::atomic<double> g_lastVolumeSceneApply = 0.0; // throttle for live volume writes while dragging
+// Cross-thread guard for callbacks: target percent while the user is dragging
+// (>= 0) or -1 otherwise. Audio callbacks must not overwrite the local preview
+// between throttled hardware writes.
+std::atomic<int> g_volumeDragTargetPercent{-1};
 std::atomic<bool> g_audioCaptureNeeded = false;  // gates the WASAPI loopback thread
 std::atomic<bool> g_spectrumBandsNeeded = false; // only Pulse Orb / Plasma Thread read the frequency bands
 std::atomic<bool> g_manuallyHidden = false;      // user-toggled hide, via menu or hotkey
@@ -9105,7 +9292,9 @@ UINT g_registeredHotkeyVk = 0;                   // vk currently registered with
 bool g_hotkeyRegistered = false;
 
 // --- Zero-CPU parking for idle/fullscreen auto-hide (mirrors g_manuallyHidden) ---
-std::atomic<bool> g_autoHiddenParked = false;          // true while OS-hidden due to idle/fullscreen auto-hide
+thread_local std::atomic<bool> g_autoHiddenParked{false};  // per-overlay parked state
+std::atomic<bool> g_anyAutoHiddenParked{false};            // at least one overlay is parked
+std::atomic<uint64_t> g_revealEpoch{0};                    // bumped to wake parked overlays on any event
 std::atomic<bool> g_fullscreenOverrideVisible = false; // user forced the island visible via hotkey while fullscreen
 std::atomic<bool> g_isFullscreen = false;              // cached fullscreen state, shared with the hotkey handler
 std::atomic<double> g_hotkeyUnhideUntil = 0.0;         // grace deadline to keep island visible after hotkey / settings unhide
@@ -9129,10 +9318,10 @@ std::atomic<double> g_btNextPoll{0.0};
 std::atomic<double> g_btTabSeenAt{0.0};
 // The weather card (render thread draws, window thread clicks): Sky page open, and where its chip and hero are, in
 // content units. g_skyPaused: battery saver is on, so the sky stands still.
-bool g_weatherSkyPage = false;
-int g_calendarWeatherPage = 0;  // 0 = Weather, 1 = Calendar (inside the merged scene)
-D2D1_RECT_F g_weatherChipHit{};
-D2D1_RECT_F g_weatherHeroHit{};
+thread_local bool g_weatherSkyPage = false;
+thread_local int g_calendarWeatherPage = 0;  // 0 = Weather, 1 = Calendar (inside the merged scene)
+thread_local D2D1_RECT_F g_weatherChipHit{};
+thread_local D2D1_RECT_F g_weatherHeroHit{};
 std::atomic<double> g_weatherTabSeenAt{0.0};
 std::atomic<double> g_aqiTabSeenAt{0.0};
 
@@ -9141,11 +9330,11 @@ bool RunsCodeWhenOpened(const std::wstring& path);
 // ── Transfers tab state ──────────────────────────────────────────────────────
 // Written by the renderer and read by the window procedure, which run on the same (UI) thread.
 std::atomic<double> g_transfersTabSeenAt{0.0};
-TransferUI::Hits g_transferHits;
-std::vector<uint64_t> g_transferDrawnIds;   // the items in the order the card drew them (hits refer to these)
-uint64_t g_transferFocusId = 0;             // the deck card the user picked; 0: the collector's own lead
-bool g_transferListPage = false;
-int g_transferListFirst = 0;                // the list page's first row (the wheel scrolls it)
+thread_local TransferUI::Hits g_transferHits;
+thread_local std::vector<uint64_t> g_transferDrawnIds;   // the items in the order the card drew them (hits refer to these)
+thread_local uint64_t g_transferFocusId = 0;             // the deck card the user picked; 0: the collector's own lead
+thread_local bool g_transferListPage = false;
+thread_local int g_transferListFirst = 0;                // the list page's first row (the wheel scrolls it)
 struct TransferClickTarget {
     std::wstring path;                      // a file: Show in folder
     uint32_t steamAppId = 0;                // a Steam download: Steam's Downloads page
@@ -9154,20 +9343,20 @@ struct TransferClickTarget {
     DWORD pid = 0;
 };
 // The Done card (a download that just finished) and the history, as the card last drew them.
-TrafficCollect::Finish g_transferDone;      // valid while g_transferHasDone
-bool g_transferHasDone = false;
-std::vector<TrafficCollect::Finish> g_transferHistory;   // a copy of the collector's, refreshed when it changes
-uint32_t g_transferHistoryVersion = 0xFFFFFFFFu;
-bool g_transferHistoryPage = false;
-int g_transferHistoryFirst = 0;             // the history page's first row (the wheel scrolls it)
+thread_local TrafficCollect::Finish g_transferDone;      // valid while g_transferHasDone
+thread_local bool g_transferHasDone = false;
+thread_local std::vector<TrafficCollect::Finish> g_transferHistory;   // a copy of the collector's, refreshed when it changes
+thread_local uint32_t g_transferHistoryVersion = 0xFFFFFFFFu;
+thread_local bool g_transferHistoryPage = false;
+thread_local int g_transferHistoryFirst = 0;             // the history page's first row (the wheel scrolls it)
 std::atomic<int> g_transferArtFirst{0};     // ...told to the Transfers thread, which gets those rows' icons ready
-uint64_t g_transferDismissedId = 0;         // the Done card the user put away
-std::vector<uint64_t> g_transferSeenIds;    // finishes the user has seen on the card (the collapsed check goes)
-double g_transferClearArmedUntil = 0.0;     // "Clear" clicked once: a second click before this forgets the history
-double g_transferOpenArmedUntil = 0.0;      // a program's Open clicked once: a second click before this runs it
-std::wstring g_transferOpenArmedPath;
-TransferUI::Act g_transferHoverAct = TransferUI::Act::None;   // the card's part under the mouse
-int g_transferHoverItem = -1;
+thread_local uint64_t g_transferDismissedId = 0;         // the Done card this overlay's user put away
+thread_local std::vector<uint64_t> g_transferSeenIds;    // finishes the user has seen on the card (the collapsed check goes)
+thread_local double g_transferClearArmedUntil = 0.0;     // "Clear" clicked once: a second click before this forgets the history
+thread_local double g_transferOpenArmedUntil = 0.0;      // a program's Open clicked once: a second click before this runs it
+thread_local std::wstring g_transferOpenArmedPath;
+thread_local TransferUI::Act g_transferHoverAct = TransferUI::Act::None;   // the card's part under the mouse
+thread_local int g_transferHoverItem = -1;
 std::atomic<bool> g_transferClearHistory{false};   // the window asks the Transfers thread to forget the history
 
 // The button under the mouse, as the card last drew it (null: none).
@@ -9208,8 +9397,8 @@ const TrafficCollect::Finish* TransferUnseenOf(const TrafficCollect::Snapshot& s
     return f && !TransferSeen(f->id) && TrafficCollect::Now() - f->at < 600.0 ? f : nullptr;
 }
 
-std::vector<TransferClickTarget> g_transferTargets;   // parallel to g_transferDrawnIds
-std::vector<TrafficCollect::TopApp> g_transferTopApps;   // the quiet card's busiest apps, in drawn order
+thread_local std::vector<TransferClickTarget> g_transferTargets;   // parallel to g_transferDrawnIds
+thread_local std::vector<TrafficCollect::TopApp> g_transferTopApps;   // the quiet card's busiest apps, in drawn order
 
 // Covers and app icons for Transfers: decoded on the Transfers thread (never on the render thread), premultiplied
 // BGRA, keyed "c:<image path>" or "i:<exe path>". The renderer turns them into bitmaps on demand.
@@ -9263,12 +9452,12 @@ bool TransferReducedMotion() {
     }
     return reduced;
 }
-bool g_weatherTabSettled = false;   // the last weather card drawn was the resting tab, not a slide between tabs
+thread_local bool g_weatherTabSettled = false;   // the last weather card drawn was the resting tab, not a slide between tabs
 std::atomic<bool> g_skyPaused{false};
 std::atomic<bool> g_isDnDActive = false;
 void* g_wnfDndSubscription = nullptr;
 
-std::atomic<bool> g_pinnedExpanded{false};
+thread_local std::atomic<bool> g_pinnedExpanded{false};
 std::atomic<double> g_transientExpandedUntil{0.0};  // temporary auto-expand (e.g. file copied in Explorer)
 std::atomic<int> g_pillOpacityOverride{-1};
 
@@ -9422,11 +9611,12 @@ std::wstring FormatWithName(const wchar_t* format, const std::wstring& name) {
 }
 
 // ── Dashboard tab loop ───────────────────────────────────────────────────────
-// Tabs are built from Modules.TabOrder so the user can arrange them freely.
-// Primary stays at index 0 (Media while playing, Time when idle); Calendar and
-// every enabled module follow in the user's order. Lyrics appears only while
-// media is available; with "pin lyrics first" it sits at index 0 and pushes
-// Primary to index 1.
+// Tabs are built from Modules.TabOrder. Watch is pinned first while enabled and
+// cannot be reordered; disabling it hides it from the visible sequence. Media
+// Control (TabKind::Primary) is a dynamic scene that exists only while a media
+// session is available and is inserted immediately after Watch (or first when
+// Watch is disabled); it never enters Modules.TabOrder and never replaces Watch.
+// The remaining enabled scenes follow in the user's saved order.
 
 inline bool IsUserSceneKind(TabKind kind) {
     return kind >= TabKind::Watch && kind <= TabKind::Clipboard;
@@ -9485,6 +9675,14 @@ inline std::vector<TabKind> DefaultTabOrder() {
             TabKind::CalendarWeather, TabKind::Timer, TabKind::FileTray, TabKind::Clipboard};
 }
 
+inline void PinWatchFirstTab(std::vector<TabKind>& order) {
+    const auto it = std::find(order.begin(), order.end(), TabKind::Watch);
+    if (it != order.end() && it != order.begin()) {
+        order.erase(it);
+        order.insert(order.begin(), TabKind::Watch);
+    }
+}
+
 inline std::vector<TabKind> ParseTabOrder(const std::wstring& raw) {
     std::vector<TabKind> order;
     bool explicitWatch = false;
@@ -9512,15 +9710,35 @@ inline std::vector<TabKind> ParseTabOrder(const std::wstring& raw) {
     for (TabKind kind : DefaultTabOrder()) {
         if (std::find(order.begin(), order.end(), kind) == order.end()) order.push_back(kind);
     }
+    // Watch is pinned first; a saved value that places it later is normalized.
+    PinWatchFirstTab(order);
     return order;
 }
 
 inline std::wstring TabOrderToString(const std::vector<TabKind>& order) {
     std::wstring out;
+    auto append = [&](TabKind kind) {
+        if (!IsUserSceneKind(kind)) return;
+        std::wstring token = TabKindStableId(kind);
+        if (out.empty()) {
+            out = std::move(token);
+            return;
+        }
+        // Never write Watch twice if the caller passed a duplicated vector.
+        size_t pos = 0;
+        while ((pos = out.find(token, pos)) != std::wstring::npos) {
+            const bool leftOk = pos == 0 || out[pos - 1] == L',';
+            const bool rightOk = pos + token.size() == out.size() || out[pos + token.size()] == L',';
+            if (leftOk && rightOk) return;
+            pos += token.size();
+        }
+        out += L",";
+        out += token;
+    };
+    // Watch is always serialized first; the rest keep their relative order.
+    append(TabKind::Watch);
     for (TabKind kind : order) {
-        if (!IsUserSceneKind(kind)) continue;
-        if (!out.empty()) out += L",";
-        out += TabKindStableId(kind);
+        if (kind != TabKind::Watch) append(kind);
     }
     return out;
 }
@@ -9553,14 +9771,26 @@ inline bool TabKindIsActive(TabKind kind, const Settings& settings, bool mediaVi
 
 inline TabPlan BuildTabPlan(const Settings& settings, bool mediaView) {
     TabPlan plan;
-    if (mediaView) plan.tabs.push_back(TabKind::Primary);
     std::vector<TabKind> order = settings.tabOrder;
     if (order.empty()) order = DefaultTabOrder();
-    for (TabKind kind : order) {
-        if (!IsUserSceneKind(kind)) continue;
-        if (!TabKindIsActive(kind, settings, mediaView)) continue;
-        plan.tabs.push_back(kind);
+    // Watch is pinned first while enabled in both views. Media Control is
+    // dynamic: it exists only in the media view (an available Windows media
+    // session) and sits immediately after Watch, or first when Watch is off.
+    if (TabKindIsActive(TabKind::Watch, settings, mediaView)) {
+        plan.tabs.push_back(TabKind::Watch);
     }
+    if (mediaView) {
+        plan.tabs.push_back(TabKind::Primary);
+    }
+    auto addScene = [&](TabKind kind) {
+        if (!IsUserSceneKind(kind) || kind == TabKind::Watch) return;
+        if (!TabKindIsActive(kind, settings, mediaView)) return;
+        if (std::find(plan.tabs.begin(), plan.tabs.end(), kind) != plan.tabs.end()) return;
+        plan.tabs.push_back(kind);
+    };
+    for (TabKind kind : order) addScene(kind);
+    // Defensive: an incomplete saved order still shows every enabled scene.
+    for (TabKind kind : DefaultTabOrder()) addScene(kind);
     return plan;
 }
 
@@ -9691,7 +9921,8 @@ inline TabKind CurrentDashboardKind(const Settings& settings) {
     return plan.tabs[static_cast<size_t>(idx)];
 }
 
-// Index of Media Control (always 0 in the media plan).
+// Index of Media Control in the current plan: 1 when Watch is enabled and
+// visible, 0 when Watch is disabled. -1 when no media view is active.
 int MediaTabIndex(const Settings& settings) {
     return CurrentTabPlan(settings).IndexOf(TabKind::Primary);
 }
@@ -9793,7 +10024,7 @@ struct FindAppWindowData {
 };
 BOOL CALLBACK FindAppWindowProc(HWND hwnd, LPARAM lParam) {
     auto* d = reinterpret_cast<FindAppWindowData*>(lParam);
-    if (hwnd == g_hwnd || GetWindow(hwnd, GW_OWNER) || !IsWindowVisible(hwnd)) return TRUE;
+    if (IsOverlayWindow(hwnd) || GetWindow(hwnd, GW_OWNER) || !IsWindowVisible(hwnd)) return TRUE;
     const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (ex & WS_EX_TOOLWINDOW) return TRUE;
     BOOL cloaked = FALSE;
@@ -10310,7 +10541,11 @@ MediaContentPoint MediaContentFromClient(int clientX, int clientY) {
         stamp = 0;  // torn; force another attempt (or bail out below)
     }
 
-    if (stamp == 0 || GetTickCount64() - stamp > 500) {
+    // Stamp 0 means no frame has been published yet on this overlay thread.
+    // Do not reject an older stamp: a static Volume/Media scene may not repaint
+    // for seconds, and the last painted geometry is still the visible layout.
+    // Expanded/collapsed state is checked by the individual hit tests instead.
+    if (stamp == 0) {
         return out;
     }
 
@@ -10431,7 +10666,7 @@ float MediaScrubFractionFromContent(const MediaContentPoint& rawPt) {
 // Volume scene hit-testing: the scene's layout is fixed (380x184 logical), so
 // it reads the same constants DrawVolumeDashboard paints with.
 float VolumeSliderFractionAt(const MediaContentPoint& pt) {
-    if (!pt.valid) return -1.0f;
+    if (!pt.valid || pt.height <= MediaLayout::kExpandedMinHeight) return -1.0f;
     if (pt.y < VolumeLayout::kOutSliderY - VolumeLayout::kSliderHitHalf ||
         pt.y > VolumeLayout::kOutSliderY + VolumeLayout::kSliderHitHalf) {
         return -1.0f;
@@ -10446,7 +10681,8 @@ float VolumeSliderFractionAt(const MediaContentPoint& pt) {
 
 // 0 = output mute (headphones / speaker icon), 1 = cycle output device.
 int VolumeButtonAt(const MediaContentPoint& pt) {
-    if (!pt.valid || pt.x < VolumeLayout::kRowBtnLeft || pt.x > VolumeLayout::kRowBtnRight) return -1;
+    if (!pt.valid || pt.height <= MediaLayout::kExpandedMinHeight) return -1;
+    if (pt.x < VolumeLayout::kRowBtnLeft || pt.x > VolumeLayout::kRowBtnRight) return -1;
     if (pt.y >= VolumeLayout::kOutCycleTop && pt.y <= VolumeLayout::kOutCycleBottom) return 1;
     if (pt.y >= VolumeLayout::kMuteTop && pt.y <= VolumeLayout::kMuteBottom) return 0;
     return -1;
@@ -11132,7 +11368,7 @@ inline BOOL CALLBACK MonitorEnumProc(HMONITOR hMonitor, HDC, LPRECT, LPARAM dwDa
     return TRUE;
 }
 
-inline HMONITOR GetAnchorMonitorFor(int targetMonitor) {
+inline HMONITOR GetAnchorMonitorForGlobal(int targetMonitor) {
     HMONITOR selectedMonitor = nullptr;
 
     if (targetMonitor == -1) {
@@ -11154,6 +11390,13 @@ inline HMONITOR GetAnchorMonitorFor(int targetMonitor) {
         selectedMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     }
     return selectedMonitor;
+}
+
+inline HMONITOR GetAnchorMonitorFor(int targetMonitor) {
+    // Each overlay render thread is pinned to its own monitor; geometry helpers
+    // called from that thread always measure that monitor's work area.
+    if (IsOverlayThread() && t_overlay && t_overlay->monitor) return t_overlay->monitor;
+    return GetAnchorMonitorForGlobal(targetMonitor);
 }
 
 inline HMONITOR GetAnchorMonitor() {
@@ -11200,6 +11443,108 @@ int GetMonitorRefreshRate(HWND hwnd) {
     int rate = GetDeviceCaps(hdc, VREFRESH);
     ReleaseDC(nullptr, hdc);
     return (rate > 1) ? rate : 60;
+}
+
+// ── Monitor cache / display topology ─────────────────────────────────────────
+// The full monitor list is queried only when the display topology may have
+// changed (startup, WM_DISPLAYCHANGE, mode switch), never on every Settings
+// paint/open. Each monitor gets a stable system interface id and a friendly
+// "Монитор N — W×H" label; primary comes first.
+#ifndef EDD_GET_DEVICE_INTERFACE_NAME
+#define EDD_GET_DEVICE_INTERFACE_NAME 0x00000001
+#endif
+
+struct CachedMonitor {
+    HMONITOR handle = nullptr;
+    std::wstring stableId;
+    std::wstring label;
+    RECT bounds{};
+    RECT work{};
+    bool primary = false;
+};
+
+std::mutex g_monitorCacheMutex;
+std::vector<CachedMonitor> g_monitorCache;
+
+struct MonitorQueryContext {
+    std::vector<CachedMonitor> monitors;
+};
+
+BOOL CALLBACK QueryMonitorProc(HMONITOR hMonitor, HDC, LPRECT, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<MonitorQueryContext*>(lParam);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMonitor, &mi)) return TRUE;
+    std::wstring stableId;
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME) && dd.DeviceID[0]) {
+        stableId = dd.DeviceID;
+    }
+    if (stableId.empty()) {
+        DISPLAY_DEVICEW dd2{};
+        dd2.cb = sizeof(dd2);
+        if (EnumDisplayDevicesW(mi.szDevice, 0, &dd2, 0) && dd2.DeviceID[0]) stableId = dd2.DeviceID;
+    }
+    if (stableId.empty()) stableId = mi.szDevice;  // last-resort fallback
+    CachedMonitor m;
+    m.handle = hMonitor;
+    m.stableId = stableId;
+    m.bounds = mi.rcMonitor;
+    m.work = mi.rcWork;
+    m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    ctx->monitors.push_back(std::move(m));
+    return TRUE;
+}
+
+std::vector<CachedMonitor> QueryMonitorsNow() {
+    MonitorQueryContext ctx;
+    EnumDisplayMonitors(nullptr, nullptr, QueryMonitorProc, reinterpret_cast<LPARAM>(&ctx));
+    std::sort(ctx.monitors.begin(), ctx.monitors.end(), [](const CachedMonitor& a, const CachedMonitor& b) {
+        if (a.primary != b.primary) return a.primary;
+        if (a.bounds.left != b.bounds.left) return a.bounds.left < b.bounds.left;
+        if (a.bounds.top != b.bounds.top) return a.bounds.top < b.bounds.top;
+        return a.stableId < b.stableId;
+    });
+    int n = 1;
+    for (CachedMonitor& m : ctx.monitors) {
+        wchar_t buf[128] = {};
+        const int w = m.bounds.right - m.bounds.left;
+        const int h = m.bounds.bottom - m.bounds.top;
+        swprintf_s(buf, L"Монитор %d — %d×%d", n++, w, h);
+        m.label = buf;
+    }
+    return ctx.monitors;
+}
+
+std::vector<CachedMonitor> GetCachedMonitors() {
+    std::lock_guard lock(g_monitorCacheMutex);
+    return g_monitorCache;
+}
+
+void SetCachedMonitors(std::vector<CachedMonitor> monitors) {
+    std::lock_guard lock(g_monitorCacheMutex);
+    g_monitorCache = std::move(monitors);
+}
+
+bool MonitorTopologyEqual(const std::vector<CachedMonitor>& a, const std::vector<CachedMonitor>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].stableId != b[i].stableId || a[i].primary != b[i].primary ||
+            a[i].bounds.left != b[i].bounds.left || a[i].bounds.top != b[i].bounds.top ||
+            a[i].bounds.right != b[i].bounds.right || a[i].bounds.bottom != b[i].bounds.bottom ||
+            a[i].work.left != b[i].work.left || a[i].work.top != b[i].work.top ||
+            a[i].work.right != b[i].work.right || a[i].work.bottom != b[i].work.bottom) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Asks the overlay manager thread to reconcile overlay windows with the
+// current settings and monitor topology. Safe from any thread.
+void SignalOverlaySync() {
+    if (g_overlayManagerEvent) SetEvent(g_overlayManagerEvent);
 }
 
 D2D1_COLOR_F GetSystemAccentColor() {
@@ -11296,11 +11641,15 @@ void LoadSettings() {
     if (mon == L"primary") next.targetMonitor = 0;
     else if (mon == L"follow") next.targetMonitor = -1;
     else next.targetMonitor = _wtoi(mon.c_str());
+    // Multi-monitor display mode: default "all" preserves the previous
+    // behavior for existing users; "single" stores the stable monitor id.
+    next.monitorSingle = EqualsNoCase(GetStringSettingCopy(L"Appearance.MonitorMode"), L"single");
+    next.monitorId = GetStringSettingCopy(L"Appearance.MonitorId");
 
     // Auto DPI scaling: multiply sizeScale by monitor DPI factor for the target display.
     // On mixed-DPI setups or a 4K 200% display this scales the island to the right physical size.
     next.autoDpiScale = (Wh_GetIntSetting(L"Appearance.AutoDpiScale") != 0);
-    HMONITOR anchorMon = GetAnchorMonitorFor(next.targetMonitor);
+    HMONITOR anchorMon = GetAnchorMonitorForGlobal(next.targetMonitor);
     const float dpi = next.autoDpiScale ? GetMonitorDpiScale(anchorMon) : 1.0f;
     next.sizeScale = next.baseSizeScale * dpi;
 
@@ -11551,9 +11900,13 @@ void LoadSettings() {
             const std::wstring v = WhCompat::GetString(key);
             return v.empty() ? fallback : _wtoi(v.c_str());
         };
-        next.bluetoothWarnPercent = ClampInt(cfgInt(L"Modules.BtThresholdWarn", 30), 1, 100);
-        next.bluetoothLowPercent = ClampInt(cfgInt(L"Modules.BtThresholdLow", 15), 1, 100);
-        next.bluetoothCriticalPercent = ClampInt(cfgInt(L"Modules.BtThresholdCritical", 5), 1, 100);
+        const BattAlert::Thresholds btThresholds = BattAlert::EffectiveThresholds(
+            cfgInt(L"Modules.BtThresholdWarn", 30),
+            cfgInt(L"Modules.BtThresholdLow", 15),
+            cfgInt(L"Modules.BtThresholdCritical", 5));
+        next.bluetoothWarnPercent = btThresholds.warning;
+        next.bluetoothLowPercent = btThresholds.low;
+        next.bluetoothCriticalPercent = btThresholds.critical;
         next.clipboardSaveImages = cfgInt(L"Modules.ClipboardSaveImages", 1) != 0;
         next.clipboardMaxItems = ClampInt(cfgInt(L"Modules.ClipboardMaxItems", 20), 1, 20);
         next.clipboardExcludedApps = GetStringSettingCopy(L"Modules.ClipboardExcludedApps");
@@ -12001,8 +12354,11 @@ void LoadSettings() {
         next.hardwareShowNetDown = cfgBool(L"Modules.HardwareShowNetDown", true);
         const std::wstring units = GetStringSettingCopy(L"Modules.HardwareNetUnits");
         next.hardwareNetUnits = EqualsNoCase(units, L"mbs") ? L"mbs" : L"kbs";
+        // Legacy single hardware refresh knob: migrated as a lower bound on the
+        // SRM per-metric target intervals (Cpu 3 s, Ram/Gpu 5 s, Disks 10 s,
+        // Network 3 s). The old default 1000 ms is below every target.
         const int refresh = Wh_GetIntSetting(L"Modules.HardwareRefreshMs");
-        next.hardwareRefreshMs = refresh > 0 ? ClampInt(refresh, 250, 5000) : 1000;
+        next.hardwareRefreshMs = refresh > 0 ? Srm::MigrateLegacyHardwareRefreshMs(refresh) : 1000;
         const std::wstring disk = GetStringSettingCopy(L"Modules.HardwareDiskDrive");
         next.hardwareDiskDrive = (disk.empty() || disk == L"system") ? L"all" : disk;
     }
@@ -12021,12 +12377,12 @@ void LoadSettings() {
         next.contourBorderMode = next.contourBorderEnabled ? ContourBorderMode::Default : ContourBorderMode::Borderless;
     }
     next.clockAccentGlow = Wh_GetIntSetting(L"Themes.ClockAccentGlow") != 0;
-    if ((g_autoHiddenParked.load() && (next.autoHideIdleSeconds == 0 || next.unhideOnHover)) ||
+    if ((g_anyAutoHiddenParked.load() && (next.autoHideIdleSeconds == 0 || next.unhideOnHover)) ||
         (g_manuallyHidden.load() && !next.hideShowHotkeyEnabled)) {
-        g_autoHiddenParked = false;
+        g_revealEpoch.fetch_add(1, std::memory_order_relaxed);
         g_manuallyHidden = false;
         g_hotkeyUnhideUntil.store(NowSeconds() + (next.autoHideIdleSeconds > 0 ? next.autoHideIdleSeconds : 6.0));
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+        PostToOverlays(WM_APP_NEW_EVENT);
     }
 
     // Privacy Indicators: unified reading with complete fallback to legacy keys
@@ -12050,15 +12406,22 @@ void LoadSettings() {
     // this, both could read the same "old" values and each decide a hotkey
     // re-registration was needed, or neither would.
     bool cityChanged = false;
+    bool weatherUnitChanged = false;
+    bool weatherUnitFahrenheit = false;
     bool hotkeySettingChanged = false;
     bool backdropChanged = false;
     bool capsLockChanged = false;
     bool clipTabDisabled = false;
     bool clipTabEnabled = false;
+    bool monitorModeChanged = false;
     {
         std::lock_guard lock(g_settingsMutex);
+        // A unit change only re-renders already-loaded metric data: it never
+        // clears the snapshot and never triggers a network request.
         cityChanged = next.weatherCity != g_settings.weatherCity || next.weather != g_settings.weather ||
-                      next.weatherFahrenheit != g_settings.weatherFahrenheit || next.airQuality != g_settings.airQuality;
+                      next.airQuality != g_settings.airQuality;
+        weatherUnitChanged = next.weatherFahrenheit != g_settings.weatherFahrenheit;
+        weatherUnitFahrenheit = next.weatherFahrenheit;
         if (cityChanged) ++g_weatherRevision;
         capsLockChanged = next.capsLock != g_settings.capsLock;
         hotkeySettingChanged =
@@ -12075,6 +12438,7 @@ void LoadSettings() {
             next.micMuteVk != g_settings.micMuteVk;
         clipTabDisabled = g_settings.clipboardTab && !next.clipboardTab;
         clipTabEnabled = !g_settings.clipboardTab && next.clipboardTab;
+        monitorModeChanged = next.monitorSingle != g_settings.monitorSingle || next.monitorId != g_settings.monitorId;
         backdropChanged =
             next.backdropMaterial != g_settings.backdropMaterial ||
             std::fabs(next.backdropTint - g_settings.backdropTint) > 0.001f ||
@@ -12122,6 +12486,19 @@ void LoadSettings() {
         std::lock_guard lock(g_stateMutex);
         g_state.weather = WeatherSnapshot();
         g_state.airQuality = AirQualitySnapshot();
+    } else if (weatherUnitChanged) {
+        // Convert the displayed values in place from the canonical metric
+        // fields; cached/previous data stays on screen and no request is made.
+        std::lock_guard lock(g_stateMutex);
+        WeatherSnapshot& w = g_state.weather;
+        if (w.hasData) {
+            const double temp = weatherUnitFahrenheit && w.tempC > -100 ? w.tempC * 9.0 / 5.0 + 32.0 : w.tempC;
+            w.temperature = static_cast<float>(temp);
+            const double feels = weatherUnitFahrenheit && w.feelsLikeC > -100 ? w.feelsLikeC * 9.0 / 5.0 + 32.0 : w.feelsLikeC;
+            w.feelsLike = feels > -100 ? std::to_wstring(int(std::lround(feels))) : L"";
+            const double wind = w.windKmph >= 0 ? (weatherUnitFahrenheit ? w.windKmph * 0.621371 : w.windKmph) : -1;
+            w.windSpeed = wind >= 0 ? std::to_wstring(int(std::lround(wind))) : L"";
+        }
     }
     if (cityChanged && g_settingsChangedEvent) {
         SetEvent(g_settingsChangedEvent);
@@ -12137,19 +12514,23 @@ void LoadSettings() {
     // RenderThreadProc does the initial registration itself right after
     // CreateWindowExW. Every later call (e.g. from WhTool_ModSettingsChanged)
     // re-registers live so hotkey edits apply without a mod restart.
-    // Posted, not called: UnregisterHotKey / RegisterHotKey fail with
-    // ERROR_WINDOW_OF_OTHER_THREAD from this thread, which left the old
-    // combination registered, the new one never registered, and the bookkeeping
-    // flag claiming otherwise -- so switching the hotkey off never released it.
+    // Posted, not called: hotkeys are registered on the primary overlay window
+    // (its owning thread must process WM_APP_APPLY_HOTKEY). One process hosts
+    // all overlays, so the primary window handles the app-wide hotkeys.
     if (hotkeySettingChanged) {
-        if (g_hwnd) {
-            PostMessageW(g_hwnd, WM_APP_APPLY_HOTKEY, 0, 0);
+        if (HWND primary = PrimaryOverlayHwnd()) {
+            PostMessageW(primary, WM_APP_APPLY_HOTKEY, 0, 0);
         }
     }
-    // Same story for the backdrop: no-ops before the window exists, and applies
-    // live afterwards so switching blur/acrylic needs no mod restart.
-    if (backdropChanged && g_hwnd) {
-        PostMessageW(g_hwnd, WM_APP_APPLY_BACKDROP, 0, 0);
+    // Same story for the backdrop; every overlay re-applies its own material.
+    if (backdropChanged) {
+        PostToOverlays(WM_APP_APPLY_BACKDROP);
+    }
+    if (monitorModeChanged) {
+        // Start/stop overlay windows on the monitors selected by the new mode.
+        // Forward declaration is provided below; ignored before StartThreads.
+        void SignalOverlaySync();
+        SignalOverlaySync();
     }
 }
 
@@ -12243,10 +12624,13 @@ struct Slot {
     DWORD accentColor = 0;
 };
 
-Slot g_slots[kMaxPills];
+// Each overlay render thread owns its own backdrop windows and sync cache, so
+// monitors no longer fight over one global pair of DWM slots.
+thread_local Slot g_slots[kMaxPills];
 SetWindowCompositionAttribute_t g_setWca = nullptr;
 bool g_resolved = false;
 bool g_supported = false;  // API present and Windows 10 1803 or newer
+std::mutex g_classRegisterMutex;
 bool g_classRegistered = false;
 
 // Last Sync signature so idle presents that redraw content skip SetWindowPos work.
@@ -12265,7 +12649,7 @@ struct SyncFingerprint {
     int radius[kMaxPills] = {};
     int lift[kMaxPills] = {};
 };
-SyncFingerprint g_lastSync = {};
+thread_local SyncFingerprint g_lastSync = {};
 
 bool WindowsBuildAtLeast(DWORD build) {
     using RtlGetVersion_t = LONG(WINAPI*)(OSVERSIONINFOW*);
@@ -12350,17 +12734,20 @@ void ClearAccent(Slot& s) {
 
 HWND CreateBackdropWindow(HWND owner) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
-    if (!g_classRegistered) {
-        WNDCLASSEXW wc = {};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = WndProc;
-        wc.hInstance = inst;
-        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));  // black = clear for accent
-        wc.lpszClassName = kClassName;
-        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-            return nullptr;
+    {
+        std::lock_guard lock(g_classRegisterMutex);
+        if (!g_classRegistered) {
+            WNDCLASSEXW wc = {};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = WndProc;
+            wc.hInstance = inst;
+            wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));  // black = clear for accent
+            wc.lpszClassName = kClassName;
+            if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+                return nullptr;
+            }
+            g_classRegistered = true;
         }
-        g_classRegistered = true;
     }
     // No WS_EX_LAYERED (it would kill the accent); WS_EX_TRANSPARENT passes the mouse.
     // Unowned (hWndParent = nullptr): In Win32, an owned popup window is strictly forced
@@ -12400,10 +12787,8 @@ void DestroyAll() {
         s = Slot{};
     }
     g_lastSync = {};
-    if (g_classRegistered) {
-        UnregisterClassW(kClassName, GetModuleHandleW(nullptr));
-        g_classRegistered = false;
-    }
+    // Class stays registered once: other overlay threads may still own backdrop
+    // windows in the same process. It is unregistered when the process exits.
 }
 
 // Clips the window to the pill; `lift` raises the top so a notch pill gets a flat top.
@@ -12741,8 +13126,8 @@ struct PillClientRect {
     float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
     bool valid = false;
 };
-PillClientRect g_pillClientRect;
-float g_splitBoundary = 0.0f;  // client coordinates, render thread
+thread_local PillClientRect g_pillClientRect;
+thread_local float g_splitBoundary = 0.0f;  // client coordinates, render thread
 
 // The island always uses the fixed stage; the backdrop is painted by separate DWM
 // windows (see DwmBackdrop) and does not depend on the window size.
@@ -13544,7 +13929,7 @@ std::wstring MediaSourceBadge(std::wstring_view sourceName) {
 }
 
 bool WindowLooksLikeMediaSource(HWND hwnd, const std::wstring& sourceLower) {
-    if (!IsWindowVisible(hwnd) || hwnd == g_hwnd) {
+    if (!IsWindowVisible(hwnd) || IsOverlayWindow(hwnd)) {
         return false;
     }
 
@@ -13910,7 +14295,7 @@ bool IsIgnorableForegroundWindow(HWND hwnd, const std::wstring& title) {
     const std::wstring base = ToLowerCopy(BaseNameFromPath(image));
 
     return title.empty() ||
-           hwnd == g_hwnd ||
+           IsOverlayWindow(hwnd) ||
            cls == L"shell_traywnd" ||
            cls == L"workerw" ||
            cls == L"progman" ||
@@ -14078,7 +14463,7 @@ BOOL CALLBACK FindAppIconWindowProc(HWND hwnd, LPARAM lParam) {
         return TRUE;
     }
 
-    if (hwnd == g_hwnd) {
+    if (IsOverlayWindow(hwnd)) {
         return TRUE;
     }
 
@@ -14171,20 +14556,18 @@ std::vector<uint8_t> ReadWinRtStreamBytes(
 }
 
 void TriggerNudge() {
-    // If we're parked (auto-hidden), any real event must wake us regardless
-    // of the normal throttle, or it'd never be seen until the next hook/
-    // hotkey/fullscreen-recheck wake.
-    const bool wasParked = g_autoHiddenParked.exchange(false, std::memory_order_relaxed);
+    // Every real event unparks all overlays and wakes each render thread. The
+    // nudge animation itself is throttled, but even a throttled call sends
+    // WM_NULL so a parked overlay cannot miss the reveal epoch change.
+    g_revealEpoch.fetch_add(1, std::memory_order_relaxed);
     const double now = NowSeconds();
     const double previous = g_lastNudgeTime.load();
-    if (!wasParked && now - previous < 0.45) {
+    if (now - previous < 0.45) {
+        PostToOverlays(WM_NULL);
         return;
     }
     g_lastNudgeTime = now;
-    HWND hwnd = g_hwnd;
-    if (hwnd) {
-        PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
-    }
+    PostToOverlays(WM_APP_NEW_EVENT);
 }
 
 // Chooses which SMTC session the island should follow.
@@ -15120,7 +15503,7 @@ bool UiaFallbackSeek(IUIAutomation* uia, MediaService service, const std::wstrin
             return false;
         }
         if (after) *after = a;
-        const int64_t tolerance = std::max<int64_t>(25000000LL, std::min<int64_t>(a.durationTicks / 100, 50000000LL));
+        const int64_t tolerance = std::max<int64_t>(10000000LL, std::min<int64_t>(a.durationTicks / 100, 20000000LL));
         const int64_t distBefore = abs64(b.positionTicks - targetTicks);
         const int64_t distAfter = abs64(a.positionTicks - targetTicks);
         const int64_t moved = abs64(a.positionTicks - b.positionTicks);
@@ -15229,6 +15612,24 @@ DWORD WINAPI MediaThreadProc(void*) {
                         }
 
                         std::lock_guard lock(g_stateMutex);
+                        const bool userTimelineHold =
+                            (g_seekInFlight.load(std::memory_order_relaxed) ||
+                             g_mediaUserScrubActive.load(std::memory_order_relaxed)) &&
+                            g_state.media.available &&
+                            next.sourceAppUserModelId == g_state.media.sourceAppUserModelId &&
+                            next.title == g_state.media.title && next.artist == g_state.media.artist;
+                        if (userTimelineHold) {
+                            // The user is dragging the scrubber, or a released seek is
+                            // being verified off-thread. Preserve the current timeline
+                            // so a poll that read pre-seek values can neither overwrite
+                            // the local action nor cancel the in-flight seek through
+                            // harmless EndTime jitter.
+                            next.positionTicks = g_state.media.positionTicks;
+                            next.endTicks = g_state.media.endTicks;
+                            next.lastUpdatedTicks = g_state.media.lastUpdatedTicks;
+                            next.timelineStamp = g_state.media.timelineStamp;
+                            next.reportedPosition = g_state.media.reportedPosition;
+                        } else {
                         // Some sources (notably the Spotify desktop app) refresh LastUpdatedTime
                         // without moving Position(), which makes the estimate jump backwards.
                         // Hold off until a second poll confirms it is a real seek.
@@ -15289,6 +15690,7 @@ DWORD WINAPI MediaThreadProc(void*) {
                             next.positionTicks = g_state.media.positionTicks;
                             next.endTicks = g_state.media.endTicks;
                             next.lastUpdatedTicks = g_state.media.lastUpdatedTicks;
+                        }
                         }
                     } else {
                         // A session sometimes returns no TimelineProperties for a
@@ -16100,93 +16502,195 @@ void PublishBluetoothList() {
         g_state.bluetoothDevices = std::move(copy);
     }
     g_layoutDirty = true;
-    if (HWND hwnd = g_hwnd) PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+    PostToOverlays(WM_APP_NEW_EVENT);
 }
 
-// Battery alerts: each device remembers its last level and which thresholds
-// have already fired. A threshold fires once when the level crosses it on the
-// way down, and re-arms only after the battery rises 2% above it again.
-// Any thread.
+// Battery alerts: each device has its own threshold/charging state machine
+// (battery_alert.h). This block adds the shared UI bookkeeping: which device's
+// alert is currently shown (highest severity first, oldest on ties), how many
+// devices are waiting, and hover acknowledgement for Warning/Low. Alerts never
+// expire by time: Critical stays until charging is confirmed for that device,
+// Warning/Low stay until the user hovers the island and then leaves.
 std::mutex g_btLowMutex;
-struct BtBatteryAlertState {
-    int lastLevel = -1;
-    unsigned notifiedMask = 0;  // bit0 = critical, bit1 = low, bit2 = warning
+struct BtBatteryAlertEntry {
+    BattAlert::DeviceState state;
+    BluetoothDeviceCategory category = BluetoothDeviceCategory::Generic;
+    int percent = -1;
+    uint64_t activeSeq = 0;  // order in which the current alert became active
 };
-std::unordered_map<std::wstring, BtBatteryAlertState> g_btLowLast;
+std::unordered_map<std::wstring, BtBatteryAlertEntry> g_btLowLast;
+uint64_t g_btAlertSeq = 0;
 
-void BtCheckLowBattery(const std::wstring& device, int level) {
-    if (level < 0 || level > 100) return;
-    const Settings s = GetSettingsCopy();
-    const int thresholds[3] = {
-        ClampInt(s.bluetoothCriticalPercent, 1, 100),
-        ClampInt(s.bluetoothLowPercent, 1, 100),
-        ClampInt(s.bluetoothWarnPercent, 1, 100)};
-    // Strictly descending severity so a jump 40 -> 4 fires only the critical alert.
-    const unsigned bits[3] = {1u, 2u, 4u};
-    int prev = -1;
-    unsigned mask = 0;
-    int fired = -1;
+bool HasActiveBatteryAlerts() {
+    std::lock_guard lock(g_btLowMutex);
+    for (const auto& kv : g_btLowLast) {
+        if (BattAlert::IsAlertActive(kv.second.state)) return true;
+    }
+    return false;
+}
+
+// Caller holds g_btLowMutex. Picks the alert to display: Critical before Low
+// before Warning; on equal severity the alert that appeared first goes first.
+std::wstring SelectDisplayedAlertKeyLocked(int* outLevel, int* outCount) {
+    std::wstring bestKey;
+    int bestLevel = 0;
+    uint64_t bestSeq = 0;
+    bool haveBest = false;
+    int count = 0;
+    for (const auto& kv : g_btLowLast) {
+        const BtBatteryAlertEntry& e = kv.second;
+        const int level = static_cast<int>(e.state.activeLevel);
+        if (level <= 0) continue;
+        ++count;
+        if (!haveBest || level > bestLevel || (level == bestLevel && e.activeSeq < bestSeq)) {
+            haveBest = true;
+            bestKey = kv.first;
+            bestLevel = level;
+            bestSeq = e.activeSeq;
+        }
+    }
+    if (outLevel) *outLevel = bestLevel;
+    if (outCount) *outCount = count;
+    return bestKey;
+}
+
+// Publishes the currently displayed alert (or removes it when none is active)
+// into g_state.bluetoothDevice, which the renderer draws. Does not touch a
+// connect/disconnect toast when no battery alert exists.
+void PublishBluetoothAlertState() {
+    BluetoothDeviceSnapshot snapshot;
+    bool hasAlert = false;
     {
         std::lock_guard lock(g_btLowMutex);
-        BtBatteryAlertState& st = g_btLowLast[device];
-        prev = st.lastLevel;
-        // Re-arm thresholds the battery has climbed clearly back above.
-        for (int i = 0; i < 3; ++i) {
-            if (level > thresholds[i] + 2) st.notifiedMask &= ~bits[i];
-        }
-        if (prev >= 0 && level < prev) {
-            for (int i = 0; i < 3; ++i) {
-                if (thresholds[i] <= 0) continue;
-                if (level <= thresholds[i] && prev > thresholds[i] && (st.notifiedMask & bits[i]) == 0) {
-                    fired = i;
-                    break;
-                }
+        int level = 0;
+        int count = 0;
+        const std::wstring key = SelectDisplayedAlertKeyLocked(&level, &count);
+        if (level > 0 && count > 0) {
+            const auto it = g_btLowLast.find(key);
+            if (it != g_btLowLast.end()) {
+                const BtBatteryAlertEntry& e = it->second;
+                hasAlert = true;
+                snapshot.active = true;
+                snapshot.connected = true;
+                snapshot.deviceName = key;
+                snapshot.category = e.category;
+                snapshot.batteryPercent =
+                    e.state.activePercent >= 0 ? e.state.activePercent : e.percent;
+                snapshot.lowAlert = true;
+                snapshot.alertLevel = static_cast<BluetoothAlertLevel>(level);
+                snapshot.alertAcknowledged = e.state.acknowledged;
+                snapshot.alertCount = count;
+                snapshot.expiresAt = 0.0;  // no time limit for battery alerts
             }
         }
-        if (fired >= 0) {
-            // Mark this and every less severe level as notified so a later
-            // wobble at the same low charge can't produce duplicate alerts.
-            for (int i = fired; i < 3; ++i) st.notifiedMask |= bits[i];
-            if (thresholds[fired] > 0) {
-                for (int j = 0; j < fired; ++j) {
-                    if (level <= thresholds[j]) st.notifiedMask |= bits[j];
-                }
-            }
-        }
-        if (prev < 0) st.notifiedMask = 0;  // first reading after connect: record only
-        st.lastLevel = level;
-        mask = st.notifiedMask;
     }
-    (void)mask;
-    if (fired < 0 || prev < 0 || !s.bluetoothLowBattery) return;
-
-    BluetoothDeviceCategory category = BluetoothDeviceCategory::Generic;
-    {
-        std::lock_guard lock(g_btListMutex);
-        for (const BluetoothListedDevice& d : g_btList) {
-            if (d.name == device) category = d.category;
-        }
-    }
-    const wchar_t* kind = L"Bluetooth-устройства";
-    if (category == BluetoothDeviceCategory::Headphones) kind = L"Bluetooth-наушников";
-    else if (category == BluetoothDeviceCategory::Speaker) kind = L"Bluetooth-колонки";
-    Wh_Log(L"Bluetooth: battery alert (%d) - %s %d%%; charge recommended", fired, device.c_str(), level);
-    Wh_Log(L"Заряд %s — %d%%. Рекомендуется подключить зарядку", kind, level);
-    BluetoothDeviceSnapshot snapshot;
-    snapshot.active = true;
-    snapshot.connected = true;
-    snapshot.deviceName = device;
-    snapshot.category = category;
-    snapshot.batteryPercent = level;
-    snapshot.lowAlert = true;
-    snapshot.expiresAt = NowSeconds() + 5.0;
+    bool changed = false;
     {
         std::lock_guard lock(g_stateMutex);
-        g_state.bluetoothDevice = std::move(snapshot);
+        BluetoothDeviceSnapshot& cur = g_state.bluetoothDevice;
+        if (hasAlert) {
+            changed = !cur.active || !cur.lowAlert || cur.deviceName != snapshot.deviceName ||
+                      cur.category != snapshot.category || cur.batteryPercent != snapshot.batteryPercent ||
+                      cur.alertLevel != snapshot.alertLevel || cur.alertAcknowledged != snapshot.alertAcknowledged ||
+                      cur.alertCount != snapshot.alertCount;
+            if (changed) cur = snapshot;
+        } else if (cur.lowAlert || cur.alertLevel != BluetoothAlertLevel::None) {
+            // Remove only the battery-alert display; a connection toast is left alone.
+            cur = BluetoothDeviceSnapshot{};
+            changed = true;
+        }
     }
-    Automation::Engine::Instance().Dispatch(
-        {Automation::EventType::BluetoothLowBattery, device, level});
-    TriggerNudge();
+    if (changed) {
+        g_layoutDirty = true;
+        PostToOverlays(WM_NULL);
+    }
+}
+
+// Feeds one real battery reading (0..100) for a device into its state machine.
+// `hint` is the optional system charging flag; Unknown enables the sustained
+// upward-trend confirmation in the state machine.
+void BtCheckLowBattery(const std::wstring& device, BluetoothDeviceCategory category, int level,
+                       BattAlert::ChargingHint hint = BattAlert::ChargingHint::Unknown) {
+    if (level < 0 || level > 100) return;
+    const Settings s = GetSettingsCopy();
+    const BattAlert::Thresholds thresholds = BattAlert::EffectiveThresholds(
+        s.bluetoothWarnPercent, s.bluetoothLowPercent, s.bluetoothCriticalPercent);
+    BattAlert::UpdateResult res;
+    bool changed = false;
+    {
+        std::lock_guard lock(g_btLowMutex);
+        BtBatteryAlertEntry& entry = g_btLowLast[device];
+        entry.category = category;
+        entry.percent = level;
+        if (!s.bluetoothLowBattery) {
+            if (BattAlert::IsAlertActive(entry.state)) {
+                BattAlert::Reset(entry.state);
+                entry.state.lastPercent = level;
+                changed = true;
+            } else {
+                entry.state.lastPercent = level;  // keep the level fresh; no alerts while off
+            }
+        } else {
+            res = BattAlert::Update(entry.state, level, thresholds, hint);
+            if (res.alertRaised) entry.activeSeq = ++g_btAlertSeq;
+            changed = res.activeChanged || res.alertRaised || res.clearedAlert;
+        }
+    }
+    if (!s.bluetoothLowBattery) {
+        if (changed) PublishBluetoothAlertState();
+        return;
+    }
+    if (res.alertRaised) {
+        Wh_Log(L"Bluetooth: battery alert level=%d - %s %d%%",
+               static_cast<int>(res.newLevel), device.c_str(), level);
+        Automation::Engine::Instance().Dispatch(
+            {Automation::EventType::BluetoothLowBattery, device, level});
+        TriggerNudge();
+    }
+    if (changed) PublishBluetoothAlertState();
+}
+
+// Clears every device alert (used when battery notifications are switched off).
+void BtClearBatteryAlerts() {
+    bool had = false;
+    {
+        std::lock_guard lock(g_btLowMutex);
+        for (auto& kv : g_btLowLast) {
+            if (BattAlert::IsAlertActive(kv.second.state)) had = true;
+            const int last = kv.second.state.lastPercent;
+            BattAlert::Reset(kv.second.state);
+            kv.second.state.lastPercent = last;
+        }
+    }
+    if (had) PublishBluetoothAlertState();
+}
+
+// Render-thread hook: while the pointer is over the island, the displayed
+// Warning/Low alert is marked acknowledged (Critical ignores hover). Once the
+// pointer leaves, acknowledged Warning/Low alerts end and the next waiting
+// alert (if any) becomes visible. Returns true when the published alert
+// changed so the render loop repaints/continues.
+bool BtBatteryAlertsOnHover(bool hover) {
+    static bool s_wasHover = false;
+    bool changed = false;
+    {
+        std::lock_guard lock(g_btLowMutex);
+        if (hover) {
+            int level = 0;
+            const std::wstring key = SelectDisplayedAlertKeyLocked(&level, nullptr);
+            const auto it = g_btLowLast.find(key);
+            if (it != g_btLowLast.end() && BattAlert::Acknowledge(it->second.state)) {
+                changed = true;
+            }
+        } else if (s_wasHover) {
+            for (auto& kv : g_btLowLast) {
+                if (BattAlert::ClearAcknowledged(kv.second.state)) changed = true;
+            }
+        }
+    }
+    s_wasHover = hover;
+    if (changed) PublishBluetoothAlertState();
+    return changed;
 }
 
 BluetoothDeviceCategory ClassifyBluetoothDevice(
@@ -16408,6 +16912,31 @@ int TryReadBluetoothBatteryPercent(winrt::hstring const& deviceId, bool log = tr
     return result;
 }
 
+// Best-effort system charging flag for a connected wireless device. Windows
+// exposes a BatteryReport only for devices that register through its battery
+// stack (Battery.FromIdAsync); most Bluetooth peripherals (classic PKEY
+// battery, BLE GATT Battery Level) do not expose any documented charging bit.
+// When there is no report/status the caller passes Unknown and the battery
+// alert state machine confirms charging from two consecutive rising readings
+// instead (see battery_alert.h).
+BattAlert::ChargingHint TryReadBluetoothChargingHint(const std::wstring& deviceId) {
+    if (deviceId.empty()) return BattAlert::ChargingHint::Unknown;
+    try {
+        using winrt::Windows::Devices::Power::Battery;
+        using winrt::Windows::System::Power::BatteryStatus;
+        auto battery = Battery::FromIdAsync(winrt::hstring(deviceId)).get();
+        if (!battery) return BattAlert::ChargingHint::Unknown;
+        auto report = battery.GetReport();
+        if (!report) return BattAlert::ChargingHint::Unknown;
+        const BatteryStatus status = report.Status();
+        if (status == BatteryStatus::Charging) return BattAlert::ChargingHint::Charging;
+        if (status == BatteryStatus::Discharging) return BattAlert::ChargingHint::NotCharging;
+        return BattAlert::ChargingHint::Unknown;
+    } catch (...) {
+        return BattAlert::ChargingHint::Unknown;
+    }
+}
+
 // Returns the last battery percent we successfully read for this device
 // while it was connected, or -1 if we never learned one.
 int GetLastKnownBluetoothBatteryPercent(const std::wstring& deviceId) {
@@ -16451,10 +16980,14 @@ void BtListRemove(const std::wstring& id) {
                                       [](const BluetoothListedDevice& d) { return d.ids.empty(); }),
                        g_btList.end());
     }
-    // A device that left starts fresh: its first reading after reconnecting never warns.
+    // A device that left starts fresh and its alert is removed, without touching
+    // alerts that belong to any other device.
     if (!gone.empty()) {
-        std::lock_guard lock(g_btLowMutex);
-        for (const auto& name : gone) g_btLowLast.erase(name);
+        {
+            std::lock_guard lock(g_btLowMutex);
+            for (const auto& name : gone) g_btLowLast.erase(name);
+        }
+        PublishBluetoothAlertState();
     }
     PublishBluetoothList();
 }
@@ -16462,21 +16995,33 @@ void BtListRemove(const std::wstring& id) {
 // Bluetooth thread: re-reads every listed device's battery. Returns true if one is still unknown
 // and worth another quick try (a device that never reports one stops being retried quickly).
 bool PollBluetoothBatteries() {
-    std::vector<std::pair<std::wstring, std::vector<std::wstring>>> work;
+    struct WorkItem {
+        std::wstring name;
+        BluetoothDeviceCategory category;
+        std::vector<std::wstring> ids;
+    };
+    std::vector<WorkItem> work;
     {
         std::lock_guard lock(g_btListMutex);
-        for (const BluetoothListedDevice& d : g_btList) work.emplace_back(d.name, d.ids);
+        for (const BluetoothListedDevice& d : g_btList) work.push_back(WorkItem{d.name, d.category, d.ids});
     }
-    for (const auto& [name, ids] : work) {
+    for (const WorkItem& item : work) {
+        const std::wstring& name = item.name;
         int battery = -1;
-        for (const std::wstring& id : ids) {
+        std::wstring batteryId;
+        for (const std::wstring& id : item.ids) {
             battery = TryReadBluetoothBatteryPercent(winrt::hstring(id), false);
-            if (battery >= 0) break;
+            if (battery >= 0) {
+                batteryId = id;
+                break;
+            }
         }
+        bool stillListed = false;
         {
             std::lock_guard lock(g_btListMutex);
             for (BluetoothListedDevice& d : g_btList) {
                 if (d.name != name) continue;
+                stillListed = true;
                 if (battery >= 0) {
                     d.battery = battery;
                     d.misses = 0;
@@ -16485,7 +17030,15 @@ bool PollBluetoothBatteries() {
                 }
             }
         }
-        if (battery >= 0) BtCheckLowBattery(name, battery);
+        // A device can disconnect while its battery is being read: do not
+        // resurrect an alert for it after BtListRemove already erased its state.
+        if (battery >= 0 && stillListed) {
+            // A missing/invalid charging flag (Unknown) falls back to the
+            // sustained rising trend inside the alert state machine. A failed
+            // battery read (-1) is not fed in, so it neither raises nor clears alerts.
+            const BattAlert::ChargingHint hint = TryReadBluetoothChargingHint(batteryId);
+            BtCheckLowBattery(name, item.category, battery, hint);
+        }
     }
     PublishBluetoothList();
     std::lock_guard lock(g_btListMutex);
@@ -16512,9 +17065,8 @@ void HandleBluetoothConnected(
     // Re-read the default output once (event-driven, no polling).
     g_volumeEndpointStale = true;
     g_micEndpointStale = true;  // a headset's microphone may be the default now
-    if (HWND recheckHwnd = g_hwnd) {
-        PostMessageW(recheckHwnd, WM_NULL, 0, 0);
-    }
+    if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);  // refresh audio device lists
+    PostToOverlays(WM_NULL);
 
     BluetoothDeviceCategory category = ClassifyBluetoothDevice(info);
     {
@@ -16523,14 +17075,42 @@ void HandleBluetoothConnected(
     }
     BtListAdd(std::wstring(info.Id().c_str()), name, category);
 
-    if (!CurrentSettings()->bluetoothIndicator) {
-        return;
-    }
+    const auto settings = CurrentSettings();
+    const bool wantBattery = settings->bluetoothShowBattery || settings->bluetoothLowBattery;
 
     Wh_Log(L"Bluetooth: connected - %s", name.c_str());
 
     const uint64_t myGeneration = ++g_bluetoothConnectGeneration;
     const std::wstring deviceId = info.Id().c_str();
+    const int initialBattery = wantBattery ? TryReadBluetoothBatteryPercent(info.Id()) : -1;
+    if (initialBattery >= 0) {
+        // Evaluate thresholds even if the compact Bluetooth indicator is off:
+        // battery notifications are independent of the indicator/toast.
+        BtCheckLowBattery(name, category, initialBattery, TryReadBluetoothChargingHint(deviceId));
+    }
+
+    if (!settings->bluetoothIndicator) {
+        // No connect toast; alerts above (if any) were already published.
+        // Still retry a missing battery reading in the background when needed.
+        if (wantBattery && initialBattery < 0) {
+            std::thread([deviceId, name, category, myGeneration]() {
+                winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                for (int attempt = 0; attempt < 6; ++attempt) {
+                    Sleep(1500);
+                    if (g_bluetoothConnectGeneration.load() != myGeneration) break;
+                    const int battery = TryReadBluetoothBatteryPercent(winrt::hstring(deviceId));
+                    if (battery >= 0) {
+                        if (g_bluetoothConnectGeneration.load() != myGeneration) break;
+                        BtCheckLowBattery(name, category, battery, TryReadBluetoothChargingHint(deviceId));
+                        Wh_Log(L"Bluetooth: battery arrived late (%d%%) on retry %d.", battery, attempt + 1);
+                        break;
+                    }
+                }
+                winrt::uninit_apartment();
+            }).detach();
+        }
+        return;
+    }
 
     BluetoothDeviceSnapshot snapshot;
     snapshot.active = true;
@@ -16538,23 +17118,25 @@ void HandleBluetoothConnected(
     snapshot.deviceName = name;
     snapshot.category = category;
     snapshot.expiresAt = NowSeconds() + 4.0;
-    snapshot.batteryPercent = CurrentSettings()->bluetoothShowBattery
-        ? TryReadBluetoothBatteryPercent(info.Id())
-        : -1;
+    snapshot.batteryPercent = initialBattery;
 
-    {
-        std::lock_guard lock(g_stateMutex);
-        g_state.bluetoothDevice = std::move(snapshot);
+    // Do not overwrite a battery alert that the reading above may have raised.
+    if (!HasActiveBatteryAlerts()) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            g_state.bluetoothDevice = std::move(snapshot);
+        }
+        TriggerNudge();
     }
-    TriggerNudge();
 
     // Windows often hasn't populated the battery property at the exact
     // instant the connection event fires — it needs a moment to actually
-    // query the device. Keep retrying in the background for a while; if a
-    // value shows up and this connection is still the one being displayed,
-    // patch it into the live state and re-render.
-    if (CurrentSettings()->bluetoothShowBattery && snapshot.batteryPercent < 0) {
-        std::thread([deviceId, myGeneration]() {
+    // query the device. Keep retrying in the background for a while; a value
+    // that arrives late goes through the same threshold state machine (so the
+    // first reading can still raise a warning/critical alert), and if no alert
+    // is displayed it also patches the connect toast's percentage.
+    if (wantBattery && initialBattery < 0) {
+        std::thread([deviceId, name, category, myGeneration]() {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             for (int attempt = 0; attempt < 6; ++attempt) {
                 Sleep(1500);
@@ -16564,13 +17146,21 @@ void HandleBluetoothConnected(
 
                 int battery = TryReadBluetoothBatteryPercent(winrt::hstring(deviceId));
                 if (battery >= 0) {
-                    std::lock_guard lock(g_stateMutex);
-                    if (g_bluetoothConnectGeneration.load() == myGeneration &&
-                        g_state.bluetoothDevice.connected) {
-                        g_state.bluetoothDevice.batteryPercent = battery;
-                        Wh_Log(L"Bluetooth: battery arrived late (%d%%) on retry %d.", battery, attempt + 1);
+                    if (g_bluetoothConnectGeneration.load() != myGeneration) break;
+                    BtCheckLowBattery(name, category, battery, TryReadBluetoothChargingHint(deviceId));
+                    bool patchedToast = false;
+                    if (!HasActiveBatteryAlerts()) {
+                        std::lock_guard lock(g_stateMutex);
+                        if (g_bluetoothConnectGeneration.load() == myGeneration &&
+                            g_state.bluetoothDevice.connected && !g_state.bluetoothDevice.lowAlert &&
+                            g_state.bluetoothDevice.deviceName == name) {
+                            g_state.bluetoothDevice.batteryPercent = battery;
+                            g_layoutDirty = true;
+                            patchedToast = true;
+                        }
                     }
-                    TriggerNudge();
+                    Wh_Log(L"Bluetooth: battery arrived late (%d%%) on retry %d.", battery, attempt + 1);
+                    if (patchedToast) TriggerNudge();
                     break;
                 }
             }
@@ -16589,9 +17179,8 @@ void HandleBluetoothDisconnected(
     // Re-read the default output once (event-driven, no polling).
     g_volumeEndpointStale = true;
     g_micEndpointStale = true;  // a headset's microphone may be the default now
-    if (HWND recheckHwnd = g_hwnd) {
-        PostMessageW(recheckHwnd, WM_NULL, 0, 0);
-    }
+    if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);  // refresh audio device lists
+    PostToOverlays(WM_NULL);
 
     if (!CurrentSettings()->bluetoothIndicator) {
         return;
@@ -16612,6 +17201,9 @@ void HandleBluetoothDisconnected(
     }
 
     Wh_Log(L"Bluetooth: disconnected - %s", name.c_str());
+
+    // Do not overwrite an active battery alert (for this or another device).
+    if (HasActiveBatteryAlerts()) return;
 
     BluetoothDeviceSnapshot snapshot;
     snapshot.active = true;
@@ -16699,13 +17291,25 @@ DWORD WINAPI BluetoothThreadProc(void*) {
 
     // DeviceWatcher does its work via WinRT callbacks on background threads;
     // this thread keeps the watchers rooted until shutdown is signaled, and
-    // re-reads batteries for the Bluetooth tab: every 2 minutes, every 15 s while
-    // a new device hasn't reported one yet, and within 30 s while the tab is on
-    // screen. Nothing at all while the tab (or battery display) is turned off.
+    // re-reads batteries: every 2 minutes, every 15 s while a new device hasn't
+    // reported one yet, and within 30 s while the Bluetooth tab is on screen.
+    // Polling is needed when battery notifications are enabled (for the alerts,
+    // even if the Bluetooth scene itself is off) or when the Bluetooth tab shows
+    // battery levels; when both are off nothing is polled.
     double lastPoll = 0.0;
+    bool alertsDisabled = false;
     while (WaitForSingleObject(g_stopEvent, 1000) == WAIT_TIMEOUT) {
         const Settings settings = GetSettingsCopy();
-        if (!settings.bluetoothTab || !settings.bluetoothShowBattery) continue;
+        if (!settings.bluetoothLowBattery) {
+            if (!alertsDisabled) {
+                BtClearBatteryAlerts();
+                alertsDisabled = true;
+            }
+            if (!(settings.bluetoothTab && settings.bluetoothShowBattery)) continue;
+        } else if (alertsDisabled) {
+            alertsDisabled = false;
+            g_btNextPoll = 0.0;  // notifications were just enabled: check soon
+        }
         const double now = NowSeconds();
         const bool tabOnScreen = now - g_btTabSeenAt.load(std::memory_order_relaxed) < 2.0;
         if (now >= g_btNextPoll.load() || (tabOnScreen && now - lastPoll > 30.0)) {
@@ -17536,12 +18140,24 @@ void FetchAirQualityIfDue(double lat, double lon, unsigned revision) {
     g_layoutDirty = true;
 }
 
-// Keeps the volume scene's snapshot fresh: external volume keys, device
-// hot-plug and default-device changes made elsewhere all show up within a beat.
+// Keeps the volume scene's snapshot fresh without polling: the worker sleeps on
+// g_audioRefreshEvent and is woken by endpoint/default-device notifications,
+// Bluetooth connect/disconnect, the first time the Volume scene is actually
+// displayed, and by a slow 15 s fallback only while that scene is on screen.
+// Level/mute changes themselves arrive directly through the endpoint volume
+// callbacks (AudioScene::ApplySystemReading/ApplySystemMicReading), so keyboard
+// and Windows volume changes still show up immediately.
 DWORD WINAPI AudioSceneThreadProc(void*) {
-    AudioScene::Refresh();
-    while (WaitForSingleObject(g_stopEvent, 250) == WAIT_TIMEOUT) {
-        AudioScene::Refresh();
+    AudioScene::Refresh();  // initial snapshot for the first time the scene opens
+    for (;;) {
+        const bool visible = g_audioSceneVisibleCount.load(std::memory_order_relaxed) > 0;
+        HANDLE waits[2] = {g_stopEvent, g_audioRefreshEvent};
+        const DWORD count = g_audioRefreshEvent ? 2 : 1;
+        const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, visible ? 15000 : INFINITE);
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
+        if (wr == WAIT_TIMEOUT && g_audioSceneVisibleCount.load(std::memory_order_relaxed) <= 0) continue;
+        const bool changed = AudioScene::Refresh();
+        if (changed) g_layoutDirty = true;
         // If the user picked FxSound again from Windows' own sound UI (or another
         // app did), release the pause so the mixer can work again.
         if (AudioScene::HasSuspendedFxSound() && !AudioScene::FxSwitchInProgress()) {
@@ -17552,6 +18168,330 @@ DWORD WINAPI AudioSceneThreadProc(void*) {
     AudioScene::ResumeSuspended();
     return 0;
 }
+
+// ── Weather disk cache (Smart Resource Manager) ──────────────────────────────
+// Last successful reading and the last geocoding result are persisted under
+// %APPDATA%\DeskPulse so that:
+//  - cached weather is shown immediately after a restart or while offline;
+//  - the same city is not geocoded on every refresh cycle;
+//  - a reading fresher than the 60-minute TTL is not re-fetched (no network on
+//    scene open, unit change or restart).
+// All values are ASCII: strings are percent-encoded, numbers are plain text.
+namespace WeatherCache {
+
+inline constexpr double kMaxAgeSec = 3.0 * 24.0 * 3600.0;  // older cache is ignored
+
+inline std::wstring CachePath() {
+    const std::wstring dir = WhCompat::DataDirectory();
+    return dir.empty() ? std::wstring() : dir + L"\\weather_cache.ini";
+}
+inline std::wstring GeoPath() {
+    const std::wstring dir = WhCompat::DataDirectory();
+    return dir.empty() ? std::wstring() : dir + L"\\weather_geo.ini";
+}
+
+inline std::wstring Encode(const std::wstring& s) {
+    static const wchar_t* kHex = L"0123456789ABCDEF";
+    std::wstring out;
+    out.reserve(s.size() * 2);
+    for (wchar_t ch : s) {
+        const unsigned c = static_cast<unsigned>(ch);
+        if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
+            c == L'-' || c == L'_' || c == L'.') {
+            out.push_back(ch);
+        } else {
+            out.push_back(L'%');
+            out.push_back(kHex[(c >> 12) & 0xF]);
+            out.push_back(kHex[(c >> 8) & 0xF]);
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+inline std::wstring Decode(const std::wstring& s) {
+    auto hex = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        return -1;
+    };
+    std::wstring out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'%' && i + 4 < s.size()) {
+            const int a = hex(s[i + 1]), b = hex(s[i + 2]), c = hex(s[i + 3]), d = hex(s[i + 4]);
+            if (a >= 0 && b >= 0 && c >= 0 && d >= 0) {
+                out.push_back(static_cast<wchar_t>((a << 12) | (b << 8) | (c << 4) | d));
+                i += 4;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+inline bool WriteText(const std::wstring& path, const std::wstring& text) {
+    if (path.empty()) return false;
+    const std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::string bytes;
+    bytes.reserve(text.size() + 1);
+    for (wchar_t c : text) bytes.push_back(static_cast<char>(c & 0x7F));  // ASCII by construction
+    bytes.push_back('\n');
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+    CloseHandle(h);
+    if (!ok || written != bytes.size()) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+inline bool ReadLines(const std::wstring& path, std::vector<std::pair<std::wstring, std::wstring>>* out) {
+    out->clear();
+    if (path.empty()) return false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 || size.QuadPart > 256 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD read = 0;
+    const BOOL ok = ReadFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
+    CloseHandle(h);
+    if (!ok || read == 0) return false;
+    std::wstring cur;
+    for (size_t i = 0; i < read; ++i) {
+        const unsigned char c = static_cast<unsigned char>(bytes[i]);
+        if (c == '\n') {
+            if (!cur.empty() && cur.back() == L'\r') cur.pop_back();
+            const size_t eq = cur.find(L'=');
+            if (eq != std::wstring::npos && eq > 0) out->emplace_back(cur.substr(0, eq), cur.substr(eq + 1));
+            cur.clear();
+        } else {
+            cur.push_back(static_cast<wchar_t>(c));
+        }
+    }
+    return true;
+}
+
+inline bool Save(const WeatherSnapshot& w, const std::wstring& requestCity) {
+    std::wstring t;
+    t.reserve(2048);
+    auto num = [&](const wchar_t* k, double v) {
+        t += k;
+        t += L'=';
+        t += std::to_wstring(v);
+        t += L'\n';
+    };
+    auto str = [&](const wchar_t* k, const std::wstring& v) {
+        t += k;
+        t += L'=';
+        t += Encode(v);
+        t += L'\n';
+    };
+    t += L"v=1\n";
+    str(L"requestCity", requestCity);
+    t += L"savedAt=" + std::to_wstring(static_cast<long long>(time(nullptr))) + L"\n";
+    str(L"city", w.city);
+    str(L"desc", w.weatherDesc);
+    str(L"windDir", w.windDir);
+    str(L"humidity", w.humidity);
+    num(L"weatherCode", w.weatherCode);
+    num(L"tempC", w.tempC);
+    num(L"feelsLikeC", w.feelsLikeC);
+    num(L"dewPointC", w.dewPointC);
+    num(L"windKmph", w.windKmph);
+    num(L"gustKmph", w.gustKmph);
+    num(L"windDegrees", w.windDegrees);
+    num(L"humidityPct", w.humidityPct);
+    num(L"visibilityKm", w.visibilityKm);
+    num(L"uv", w.uv);
+    num(L"cloudCover", w.cloudCover);
+    num(L"pressureHpa", w.pressureHpa);
+    num(L"precipMm", w.precipMm);
+    num(L"chanceRain", w.chanceRain);
+    num(L"chanceThunder", w.chanceThunder);
+    num(L"chanceFog", w.chanceFog);
+    num(L"chanceFrost", w.chanceFrost);
+    num(L"sunriseMin", w.sunriseMin);
+    num(L"sunsetMin", w.sunsetMin);
+    num(L"moonriseMin", w.moonriseMin);
+    num(L"moonsetMin", w.moonsetMin);
+    num(L"moonIllumination", w.moonIllumination);
+    num(L"utcOffsetMin", w.utcOffsetMin);
+    num(L"lat", w.lat == w.lat ? w.lat : -999.0);
+    num(L"lon", w.lon == w.lon ? w.lon : -999.0);
+    num(L"maxTempC", w.maxTempC);
+    num(L"minTempC", w.minTempC);
+    num(L"uvMax", w.uvMax);
+    str(L"moonPhase", std::wstring(w.moonPhase.begin(), w.moonPhase.end()));
+    num(L"hourCount", w.hourCount);
+    for (int i = 0; i < w.hourCount && i < 6; ++i) {
+        const WeatherSnapshot::Hour& h = w.hours[static_cast<size_t>(i)];
+        wchar_t buf[160];
+        swprintf_s(buf, L"hour%d=%d,%d,%.3f,%d,%d,%.3f", i, h.minutes, h.code, h.tempC, h.chanceRain,
+                   h.chanceSnow, h.precipMm);
+        t += buf;
+        t += L'\n';
+    }
+    return WriteText(CachePath(), t);
+}
+
+inline bool Load(const std::wstring& requestCity, bool fahrenheit, WeatherSnapshot* out) {
+    std::vector<std::pair<std::wstring, std::wstring>> lines;
+    if (!ReadLines(CachePath(), &lines)) return false;
+    auto getRaw = [&](const wchar_t* k) -> std::wstring {
+        for (const auto& p : lines) {
+            if (p.first == k) return p.second;
+        }
+        return std::wstring();
+    };
+    if (getRaw(L"v") != L"1") return false;
+    if (Decode(getRaw(L"requestCity")) != requestCity) return false;
+    wchar_t* endp = nullptr;
+    const std::wstring savedRaw = getRaw(L"savedAt");
+    const long long savedAt = savedRaw.empty() ? 0 : _wcstoi64(savedRaw.c_str(), &endp, 10);
+    if (savedAt <= 0) return false;
+    double age = static_cast<double>(static_cast<long long>(time(nullptr)) - savedAt);
+    if (age < 0.0) age = 0.0;
+    if (age > kMaxAgeSec) return false;
+    auto getS = [&](const wchar_t* k) { return Decode(getRaw(k)); };
+    auto getD = [&](const wchar_t* k, double def) {
+        const std::wstring raw = getRaw(k);
+        if (raw.empty()) return def;
+        endp = nullptr;
+        const double v = wcstod(raw.c_str(), &endp);
+        return endp != raw.c_str() ? v : def;
+    };
+    auto getI = [&](const wchar_t* k, int def) { return static_cast<int>(std::lround(getD(k, def))); };
+
+    WeatherSnapshot w;
+    w.hasData = true;
+    w.requestFailed = false;
+    w.city = getS(L"city");
+    w.weatherDesc = getS(L"desc");
+    w.windDir = getS(L"windDir");
+    w.humidity = getS(L"humidity");
+    w.weatherCode = getI(L"weatherCode", 0);
+    w.tempC = getD(L"tempC", -999);
+    w.feelsLikeC = getD(L"feelsLikeC", -999);
+    w.dewPointC = getD(L"dewPointC", -999);
+    w.windKmph = getD(L"windKmph", -1);
+    w.gustKmph = getD(L"gustKmph", -1);
+    w.windDegrees = getD(L"windDegrees", -1);
+    w.humidityPct = getD(L"humidityPct", -1);
+    w.visibilityKm = getD(L"visibilityKm", -1);
+    w.uv = getD(L"uv", -1);
+    w.cloudCover = getD(L"cloudCover", -1);
+    w.pressureHpa = getD(L"pressureHpa", -1);
+    w.precipMm = getD(L"precipMm", -1);
+    w.chanceRain = getI(L"chanceRain", -1);
+    w.chanceThunder = getI(L"chanceThunder", -1);
+    w.chanceFog = getI(L"chanceFog", -1);
+    w.chanceFrost = getI(L"chanceFrost", -1);
+    w.sunriseMin = getI(L"sunriseMin", -1);
+    w.sunsetMin = getI(L"sunsetMin", -1);
+    w.moonriseMin = getI(L"moonriseMin", -1);
+    w.moonsetMin = getI(L"moonsetMin", -1);
+    w.moonIllumination = getD(L"moonIllumination", -1);
+    w.utcOffsetMin = getI(L"utcOffsetMin", INT_MIN);
+    const double lat = getD(L"lat", -999.0), lon = getD(L"lon", -999.0);
+    w.lat = lat < -900.0 ? NAN : lat;
+    w.lon = lon < -900.0 ? NAN : lon;
+    w.maxTempC = getD(L"maxTempC", -999);
+    w.minTempC = getD(L"minTempC", -999);
+    w.uvMax = getD(L"uvMax", -1);
+    {
+        const std::wstring moon = getS(L"moonPhase");
+        w.moonPhase.reserve(moon.size());
+        for (wchar_t c : moon) w.moonPhase.push_back(static_cast<char>(c & 0x7F));
+    }
+    w.hourCount = std::clamp(getI(L"hourCount", 0), 0, 6);
+    for (int i = 0; i < w.hourCount; ++i) {
+        wchar_t key[16];
+        swprintf_s(key, L"hour%d", i);
+        const std::wstring raw = getRaw(key);
+        WeatherSnapshot::Hour h;
+        if (swscanf_s(raw.c_str(), L"%d,%d,%lf,%d,%d,%lf", &h.minutes, &h.code, &h.tempC, &h.chanceRain,
+                      &h.chanceSnow, &h.precipMm) == 6) {
+            w.hours[static_cast<size_t>(i)] = h;
+        }
+    }
+
+    // Displayed unit fields are derived from the canonical metric values, so a
+    // cached reading is shown in the currently chosen unit without a network
+    // request after a unit change or restart.
+    const double temp = fahrenheit && w.tempC > -100 ? w.tempC * 9.0 / 5.0 + 32.0 : w.tempC;
+    w.temperature = static_cast<float>(temp);
+    const double feels = fahrenheit && w.feelsLikeC > -100 ? w.feelsLikeC * 9.0 / 5.0 + 32.0 : w.feelsLikeC;
+    w.feelsLike = feels > -100 ? std::to_wstring(int(std::lround(feels))) : L"";
+    const double wind = w.windKmph >= 0 ? (fahrenheit ? w.windKmph * 0.621371 : w.windKmph) : -1;
+    w.windSpeed = wind >= 0 ? std::to_wstring(int(std::lround(wind))) : L"";
+    w.lastUpdated = NowSeconds() - age;
+    *out = std::move(w);
+    return true;
+}
+
+inline bool LoadGeo(const std::wstring& city, double* lat, double* lon, std::wstring* place) {
+    std::vector<std::pair<std::wstring, std::wstring>> lines;
+    if (!ReadLines(GeoPath(), &lines)) return false;
+    const std::wstring key = Encode(city);
+    for (const auto& p : lines) {
+        if (p.first != key) continue;
+        const size_t a = p.second.find(L'|');
+        const size_t b = a == std::wstring::npos ? std::wstring::npos : p.second.find(L'|', a + 1);
+        if (a == std::wstring::npos || b == std::wstring::npos) return false;
+        const double la = wcstod(p.second.substr(0, a).c_str(), nullptr);
+        const double lo = wcstod(p.second.substr(a + 1, b - a - 1).c_str(), nullptr);
+        if (la != la || lo != lo || std::fabs(la) > 90.0 || std::fabs(lo) > 180.0) return false;
+        *lat = la;
+        *lon = lo;
+        *place = Decode(p.second.substr(b + 1));
+        return true;
+    }
+    return false;
+}
+
+inline void SaveGeo(const std::wstring& city, double lat, double lon, const std::wstring& place) {
+    if (city.empty() || lat != lat || lon != lon) return;
+    std::vector<std::pair<std::wstring, std::wstring>> lines;
+    ReadLines(GeoPath(), &lines);
+    const std::wstring key = Encode(city);
+    std::wstring t;
+    t.reserve(1024);
+    int kept = 0;
+    for (const auto& p : lines) {
+        if (p.first == key) continue;
+        if (kept >= 32) break;
+        t += p.first;
+        t += L'=';
+        t += p.second;
+        t += L'\n';
+        ++kept;
+    }
+    wchar_t buf[96];
+    swprintf_s(buf, L"%.6f|%.6f|", lat, lon);
+    t += key;
+    t += L'=';
+    t += buf;
+    t += Encode(place);
+    t += L'\n';
+    WriteText(GeoPath(), t);
+}
+
+}  // namespace WeatherCache
 
 DWORD WINAPI WeatherThreadProc(void*) {
     // Initial delay to avoid slowing down startup
@@ -17579,6 +18519,54 @@ DWORD WINAPI WeatherThreadProc(void*) {
             continue;
         }
 
+        static const DWORD kBackoffMs[] = {60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000};
+        static size_t backoffIndex = 0;
+        constexpr double kWeatherTtlSec = 60.0 * 60.0;  // 60 minutes from the last success
+
+        // Show the disk-cached reading right away when no reading is loaded
+        // (first start after a restart, or offline). It is marked stale by its
+        // age and gets refreshed below once the TTL allows / network responds.
+        bool needCacheLoad = false;
+        {
+            std::lock_guard lock(g_stateMutex);
+            needCacheLoad = !g_state.weather.hasData;
+        }
+        if (needCacheLoad) {
+            WeatherSnapshot cached;
+            if (WeatherCache::Load(cityOverride, isFahrenheit, &cached)) {
+                std::lock_guard lock(g_stateMutex);
+                if (revision == g_weatherRevision.load() && !g_state.weather.hasData) {
+                    g_state.weather = std::move(cached);
+                    g_layoutDirty = true;
+                }
+            }
+        }
+
+        // TTL: a reading younger than 60 minutes is not requested again. This
+        // covers restarts, opening the scene and unit changes — no needless
+        // network traffic, and the single weather worker means there can never
+        // be two requests in flight at once.
+        {
+            bool hasData = false;
+            double lastUpdated = 0.0;
+            {
+                std::lock_guard lock(g_stateMutex);
+                hasData = g_state.weather.hasData;
+                lastUpdated = g_state.weather.lastUpdated;
+            }
+            if (hasData) {
+                const double age = NowSeconds() - lastUpdated;
+                if (age >= 0.0 && age < kWeatherTtlSec) {
+                    const DWORD remainMs = static_cast<DWORD>(
+                        std::min((kWeatherTtlSec - age) * 1000.0 + 250.0, 24.0 * 3600.0 * 1000.0));
+                    HANDLE events[] = {g_stopEvent, g_settingsChangedEvent};
+                    const DWORD wr = WaitForMultipleObjects(2, events, FALSE, remainMs);
+                    if (wr == WAIT_OBJECT_0) break;
+                    continue;  // settings changed: re-read and re-evaluate the TTL
+                }
+            }
+        }
+
         int utcOffsetMin = INT_MIN;
         {
             std::lock_guard lock(g_stateMutex);
@@ -17592,44 +18580,52 @@ DWORD WINAPI WeatherThreadProc(void*) {
         size_t lastBytes = 0;
 
         // Open-Meteo is the primary source when a city is configured: free, no
-        // API key, and stable enough to poll every 15 minutes. It needs
-        // coordinates, so the city is resolved through its geocoding API first.
+        // API key, and refreshed at most once per 60-minute TTL. The city's
+        // coordinates are cached on disk, so geocoding runs only the first time
+        // (or after the city changes), not on every refresh cycle.
         if (!cityOverride.empty()) {
-            const std::wstring encodedCity = PercentEncodeUtf8(cityOverride);
-            if (!encodedCity.empty()) {
-                const std::wstring geoPath =
-                    L"/v1/search?name=" + encodedCity + L"&count=1&language=ru&format=json";
-                Wh_Log(L"Weather: geocoding \"%s\" via Open-Meteo", cityOverride.c_str());
-                const HttpResult geo = HttpGetEx(L"geocoding-api.open-meteo.com", geoPath.c_str(), true,
-                                                 L"DeskPulse/1.0");
-                lastOk = geo.ok ? 1 : 0;
-                lastStatus = geo.status;
-                lastBytes = geo.body.size();
-                double lat = NAN, lon = NAN;
-                std::wstring place;
-                if (geo.ok && geo.status == 200 &&
-                    WeatherData::ParseOpenMeteoGeocode(geo.body, &lat, &lon, &place)) {
-                    wchar_t path[512];
-                    swprintf_s(path,
-                               L"/v1/forecast?latitude=%.4f&longitude=%.4f"
-                               L"&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,"
-                               L"precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,"
-                               L"wind_direction_10m"
-                               L"&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset"
-                               L"&timezone=auto&forecast_days=1",
-                               lat, lon);
-                    Wh_Log(L"Weather: Open-Meteo forecast for %.4f, %.4f", lat, lon);
-                    const HttpResult fr = HttpGetEx(L"api.open-meteo.com", path, true, L"DeskPulse/1.0");
-                    lastOk = fr.ok ? 1 : 0;
-                    lastStatus = fr.status;
-                    lastBytes = fr.body.size();
-                    if (fr.ok && fr.status == 200 &&
-                        WeatherData::ParseOpenMeteo(fr.body, isFahrenheit, utcOffsetMin, &fresh)) {
-                        fresh.lat = lat;
-                        fresh.lon = lon;
-                        fresh.city = place.empty() ? cityOverride : place;
-                        weatherCommitted = true;
+            double lat = NAN, lon = NAN;
+            std::wstring place;
+            bool haveCoords = WeatherCache::LoadGeo(cityOverride, &lat, &lon, &place);
+            if (!haveCoords) {
+                const std::wstring encodedCity = PercentEncodeUtf8(cityOverride);
+                if (!encodedCity.empty()) {
+                    const std::wstring geoPath =
+                        L"/v1/search?name=" + encodedCity + L"&count=1&language=ru&format=json";
+                    Wh_Log(L"Weather: geocoding \"%s\" via Open-Meteo", cityOverride.c_str());
+                    const HttpResult geo = HttpGetEx(L"geocoding-api.open-meteo.com", geoPath.c_str(), true,
+                                                     L"DeskPulse/" WH_MOD_VERSION);
+                    lastOk = geo.ok ? 1 : 0;
+                    lastStatus = geo.status;
+                    lastBytes = geo.body.size();
+                    if (geo.ok && geo.status == 200 &&
+                        WeatherData::ParseOpenMeteoGeocode(geo.body, &lat, &lon, &place)) {
+                        haveCoords = true;
+                        WeatherCache::SaveGeo(cityOverride, lat, lon, place);
                     }
+                }
+            }
+            if (haveCoords) {
+                wchar_t path[512];
+                swprintf_s(path,
+                           L"/v1/forecast?latitude=%.4f&longitude=%.4f"
+                           L"&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,"
+                           L"precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,"
+                           L"wind_direction_10m"
+                           L"&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset"
+                           L"&timezone=auto&forecast_days=1",
+                           lat, lon);
+                Wh_Log(L"Weather: Open-Meteo forecast for %.4f, %.4f", lat, lon);
+                const HttpResult fr = HttpGetEx(L"api.open-meteo.com", path, true, L"DeskPulse/" WH_MOD_VERSION);
+                lastOk = fr.ok ? 1 : 0;
+                lastStatus = fr.status;
+                lastBytes = fr.body.size();
+                if (fr.ok && fr.status == 200 &&
+                    WeatherData::ParseOpenMeteo(fr.body, isFahrenheit, utcOffsetMin, &fresh)) {
+                    fresh.lat = lat;
+                    fresh.lon = lon;
+                    fresh.city = place.empty() ? cityOverride : place;
+                    weatherCommitted = true;
                 }
             }
         }
@@ -17645,7 +18641,7 @@ DWORD WINAPI WeatherThreadProc(void*) {
                 }
             }
             Wh_Log(L"Weather: Requesting weather from wttr.in/host: wttr.in, path: %s", url.c_str());
-            const HttpResult res = HttpGetEx(L"wttr.in", url.c_str(), true, L"DeskPulse/1.0");
+            const HttpResult res = HttpGetEx(L"wttr.in", url.c_str(), true, L"DeskPulse/" WH_MOD_VERSION);
             lastOk = res.ok ? 1 : 0;
             lastStatus = res.status;
             lastBytes = res.body.size();
@@ -17663,6 +18659,7 @@ DWORD WINAPI WeatherThreadProc(void*) {
             Wh_Log(L"Weather: %s, %.1f, code %d, sunrise %d, sunset %d, moon %S %.0f%%", fresh.city.c_str(),
                    fresh.temperature, fresh.weatherCode, fresh.sunriseMin, fresh.sunsetMin, fresh.moonPhase.c_str(),
                    fresh.moonIllumination);
+            WeatherCache::Save(fresh, cityOverride);
             {
                 std::lock_guard lock(g_stateMutex);
                 if (revision != g_weatherRevision.load()) continue;
@@ -17691,14 +18688,12 @@ DWORD WINAPI WeatherThreadProc(void*) {
         // a full refresh interval, but back off on repeated failures. wttr.in is
         // a free community service and rate limiting is one of the failures being
         // recovered from here, so a flat fast retry would sustain the very
-        // condition it is reacting to.
-        static const DWORD kBackoffMs[] = {60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000};
-        static size_t backoffIndex = 0;
-
+        // condition it is reacting to. On success the next request waits the
+        // full 60-minute TTL from the last successful update.
         DWORD waitMs;
         if (weatherCommitted) {
             backoffIndex = 0;
-            waitMs = 15 * 60 * 1000;
+            waitMs = 60 * 60 * 1000;
         } else {
             waitMs = kBackoffMs[backoffIndex];
             if (backoffIndex + 1 < ARRAYSIZE(kBackoffMs)) {
@@ -19651,7 +20646,7 @@ void ApplyVolumeReading(float level, bool muted, bool canSurface) {
         g_state.muted = muted;
 
         if (canSurface && changed && flyoutEnabled && !onVolumeScene &&
-            !g_volumeSceneDragging.load(std::memory_order_relaxed)) {
+            g_volumeDragTargetPercent.load(std::memory_order_relaxed) < 0) {
             surfaced = !g_state.volume.active;
             g_state.volume.active = true;
             g_state.volume.percent = percent;
@@ -19662,14 +20657,62 @@ void ApplyVolumeReading(float level, bool muted, bool canSurface) {
     }
 
     // The Audio Scene dashboard reads AudioScene's snapshot; keep it in step
-    // immediately instead of waiting for the 250 ms background refresh.
-    AudioScene::ApplySystemReading(percent, muted);
+    // immediately instead of waiting for the 250 ms background refresh. While
+    // the user drags the slider, the local preview owns the displayed value so
+    // an older/intermediate endpoint callback cannot pull the knob backwards.
+    if (g_volumeDragTargetPercent.load(std::memory_order_relaxed) < 0) {
+        AudioScene::ApplySystemReading(percent, muted);
+    }
 
     if (surfaced) {
         g_layoutDirty = true;
         // Only the first step nudges; nudging on every step made the pill bounce.
         TriggerNudge();
     }
+}
+
+// ── Volume scene slider interaction ─────────────────────────────────────────
+// The knob updates immediately (PreviewMasterPercent) while hardware writes are
+// coalesced to ~30 Hz; release always commits the exact final percent, so a
+// dropped throttle tick can neither leave a stale value nor skip the final spot.
+thread_local int t_volumeDragPercent = -1;
+thread_local int t_volumeDragAppliedPercent = -1;
+
+int VolumePercentFromFraction(float fraction) {
+    return ClampInt(static_cast<int>(Clamp(fraction, 0.0f, 1.0f) * 100.0f + 0.5f), 0, 100);
+}
+
+void ApplyVolumeSliderPercent(int pct, bool forceHardware) {
+    pct = ClampInt(pct, 0, 100);
+    t_volumeDragPercent = pct;
+    g_volumeDragTargetPercent.store(pct, std::memory_order_relaxed);
+    AudioScene::PreviewMasterPercent(pct);
+    const double now = NowSeconds();
+    const double last = g_lastVolumeSceneApply.load(std::memory_order_relaxed);
+    if (!forceHardware) {
+        if (pct == t_volumeDragAppliedPercent) return;
+        if (last > 0.0 && now - last < 0.03) return;
+    }
+    g_lastVolumeSceneApply.store(now, std::memory_order_relaxed);
+    t_volumeDragAppliedPercent = pct;
+    AudioScene::SetMasterPercent(pct);
+}
+
+void FinishVolumeSliderDrag(bool commit) {
+    if (!g_volumeSceneDragging.exchange(false, std::memory_order_relaxed)) return;
+    const int target = t_volumeDragPercent;
+    g_volumeDragTargetPercent.store(-1, std::memory_order_relaxed);
+    if (commit && target >= 0) {
+        if (target != t_volumeDragAppliedPercent) {
+            t_volumeDragAppliedPercent = target;
+            g_lastVolumeSceneApply.store(NowSeconds(), std::memory_order_relaxed);
+            AudioScene::SetMasterPercent(target);
+        } else {
+            AudioScene::PreviewMasterPercent(target);
+        }
+    }
+    t_volumeDragPercent = -1;
+    t_volumeDragAppliedPercent = -1;
 }
 
 // g_volumeEndpointStale is declared with the other globals near the top of the file.
@@ -19714,20 +20757,29 @@ public:
         if (flow == eRender && role == eConsole) {
             ++g_audioEndpointVersion;
             g_volumeEndpointStale = true;
-            if (HWND hwnd = g_hwnd) {
-                PostMessageW(hwnd, WM_NULL, 0, 0);
-            }
+            if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+            PostToOverlays(WM_NULL);
         } else if (flow == eCapture && role == eConsole) {
             g_micEndpointStale = true;
-            if (HWND hwnd = g_hwnd) {
-                PostMessageW(hwnd, WM_NULL, 0, 0);
-            }
+            if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+            PostToOverlays(WM_NULL);
         }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    // Device list changes (plug/unplug, enable/disable) arrive here; the
+    // AudioScene worker rebuilds the device lists on demand instead of a timer.
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
+        if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
+        if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+        if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 
 private:
@@ -19870,8 +20922,8 @@ void ApplyMicMuteReading(bool muted, bool surface) {
     g_layoutDirty = true;  // the collapsed island makes room for the dot
     if (surface) {
         TriggerNudge();
-    } else if (HWND hwnd = g_hwnd) {
-        PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+    } else {
+        PostToOverlays(WM_APP_NEW_EVENT);
     }
 }
 
@@ -19901,6 +20953,14 @@ public:
     HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA data) override {
         if (data) {
             ApplyMicMuteReading(data->bMuted != FALSE, true);
+            // Keep the Volume dashboard's microphone row live through the
+            // callback instead of polling every 250 ms.
+            const int percent = ClampInt(static_cast<int>(data->fMasterVolume * 100.0f + 0.5f), 0, 100);
+            AudioScene::ApplySystemMicReading(percent, data->bMuted != FALSE);
+            if (g_audioSceneVisibleCount.load(std::memory_order_relaxed) > 0) {
+                g_layoutDirty = true;
+                PostToOverlays(WM_NULL);
+            }
         }
         return S_OK;
     }
@@ -19962,7 +21022,19 @@ void UnbindMicEndpoint() {
     g_micEndpointStale = true;
 }
 
-void UpdateSystemSnapshot(bool includeGpuStats, bool includeNetStats) {
+// Per-metric sample mask for UpdateSystemSnapshot: the render loop (SRM)
+// schedules each metric on its own due time and only asks for what is due.
+enum : unsigned {
+    kSysCpu = 1u << 0,
+    kSysRam = 1u << 1,
+    kSysGpu = 1u << 2,
+    kSysDisks = 1u << 3,
+    kSysNet = 1u << 4,
+    kSysForeground = 1u << 5,
+    kSysAllMetrics = 0x3Fu,
+};
+
+void UpdateSystemSnapshot(unsigned metrics) {
     SystemSnapshot next;
     {
         std::lock_guard lock(g_stateMutex);
@@ -19972,23 +21044,26 @@ void UpdateSystemSnapshot(bool includeGpuStats, bool includeNetStats) {
 
     // GPU/network sampling is comparatively expensive (the GPU counter in
     // particular enumerates every GPU engine instance across every process
-    // using the GPU), so only sample them when something on screen is
-    // actually displaying them. Otherwise just carry the last sampled
-    // value forward (already done via `next = g_state.system` above).
-    if (includeGpuStats) {
+    // using the GPU), so each metric is sampled only when its own due time has
+    // arrived and the System Monitor scene is actually visible. Metrics that
+    // are not due carry their previous value forward (copied above).
+    if (metrics & kSysGpu) {
         next.gpuPercent = GetGpuUsage();
     }
-    if (includeNetStats) {
+    if (metrics & kSysNet) {
         GetNetworkUsage(next.netUpMbps, next.netDownMbps);
     }
 
-    MEMORYSTATUSEX memory = {};
-    memory.dwLength = sizeof(memory);
-    if (GlobalMemoryStatusEx(&memory)) {
-        next.memoryPercent = static_cast<int>(memory.dwMemoryLoad);
-        next.memoryTotalGB = static_cast<float>(memory.ullTotalPhys) / (1024.0f * 1024.0f * 1024.0f);
-        next.memoryUsedGB = next.memoryTotalGB - static_cast<float>(memory.ullAvailPhys) / (1024.0f * 1024.0f * 1024.0f);
+    if (metrics & kSysRam) {
+        MEMORYSTATUSEX memory = {};
+        memory.dwLength = sizeof(memory);
+        if (GlobalMemoryStatusEx(&memory)) {
+            next.memoryPercent = static_cast<int>(memory.dwMemoryLoad);
+            next.memoryTotalGB = static_cast<float>(memory.ullTotalPhys) / (1024.0f * 1024.0f * 1024.0f);
+            next.memoryUsedGB = next.memoryTotalGB - static_cast<float>(memory.ullAvailPhys) / (1024.0f * 1024.0f * 1024.0f);
+        }
     }
+    if (metrics & kSysDisks) {
 
     // "all" (default) enumerates every fixed drive; a single drive letter
     // limits the DISK cards to that drive. Legacy "system" maps to all too.
@@ -20055,43 +21130,48 @@ void UpdateSystemSnapshot(bool includeGpuStats, bool includeNetStats) {
         }
         if (!haveSystem) next.diskFreePercent = next.disks.front().freePercent;
     }
+    }  // kSysDisks
 
-    HWND foreground = GetForegroundWindow();
-    if (foreground && foreground != g_hwnd) {
-        wchar_t title[96] = {};
-        GetWindowTextW(foreground, title, ARRAYSIZE(title));
-        if (!IsIgnorableForegroundWindow(foreground, title)) {
-            next.foregroundTitle = title;
-            if (next.foregroundTitle.size() > 42) {
-                next.foregroundTitle.resize(42);
-                next.foregroundTitle += L"...";
+    if (metrics & kSysForeground) {
+        HWND foreground = GetForegroundWindow();
+        if (foreground && !IsOverlayWindow(foreground)) {
+            wchar_t title[96] = {};
+            GetWindowTextW(foreground, title, ARRAYSIZE(title));
+            if (!IsIgnorableForegroundWindow(foreground, title)) {
+                next.foregroundTitle = title;
+                if (next.foregroundTitle.size() > 42) {
+                    next.foregroundTitle.resize(42);
+                    next.foregroundTitle += L"...";
+                }
+
+            } else {
+                next.foregroundTitle.clear();
             }
-
-        } else {
-            next.foregroundTitle.clear();
         }
     }
 
-    FILETIME idle = {};
-    FILETIME kernel = {};
-    FILETIME user = {};
-    if (GetSystemTimes(&idle, &kernel, &user)) {
-        const ULONGLONG idleNow = FileTimeToUInt64(idle);
-        const ULONGLONG kernelNow = FileTimeToUInt64(kernel);
-        const ULONGLONG userNow = FileTimeToUInt64(user);
-        const ULONGLONG idlePrev = FileTimeToUInt64(g_prevIdleTime);
-        const ULONGLONG kernelPrev = FileTimeToUInt64(g_prevKernelTime);
-        const ULONGLONG userPrev = FileTimeToUInt64(g_prevUserTime);
+    if (metrics & kSysCpu) {
+        FILETIME idle = {};
+        FILETIME kernel = {};
+        FILETIME user = {};
+        if (GetSystemTimes(&idle, &kernel, &user)) {
+            const ULONGLONG idleNow = FileTimeToUInt64(idle);
+            const ULONGLONG kernelNow = FileTimeToUInt64(kernel);
+            const ULONGLONG userNow = FileTimeToUInt64(user);
+            const ULONGLONG idlePrev = FileTimeToUInt64(g_prevIdleTime);
+            const ULONGLONG kernelPrev = FileTimeToUInt64(g_prevKernelTime);
+            const ULONGLONG userPrev = FileTimeToUInt64(g_prevUserTime);
 
-        const ULONGLONG total = (kernelNow - kernelPrev) + (userNow - userPrev);
-        const ULONGLONG idleDelta = idleNow - idlePrev;
-        if (total > 0 && kernelPrev != 0) {
-            next.cpuPercent = ClampInt(static_cast<int>((total - idleDelta) * 100 / total), 0, 100);
+            const ULONGLONG total = (kernelNow - kernelPrev) + (userNow - userPrev);
+            const ULONGLONG idleDelta = idleNow - idlePrev;
+            if (total > 0 && kernelPrev != 0) {
+                next.cpuPercent = ClampInt(static_cast<int>((total - idleDelta) * 100 / total), 0, 100);
+            }
+
+            g_prevIdleTime = idle;
+            g_prevKernelTime = kernel;
+            g_prevUserTime = user;
         }
-
-        g_prevIdleTime = idle;
-        g_prevKernelTime = kernel;
-        g_prevUserTime = user;
     }
 
     std::lock_guard lock(g_stateMutex);
@@ -20100,6 +21180,75 @@ void UpdateSystemSnapshot(bool includeGpuStats, bool includeNetStats) {
     next.volumeMuted = g_state.system.volumeMuted;
     g_state.system = next;
     g_state.muted = next.volumeMuted;
+}
+
+// SRM: System Monitor sampling worker. All hardware metrics (PDH GPU/network
+// counters, GlobalMemoryStatusEx, disk enumeration, GetSystemTimes and the
+// foreground-window title) are collected here, never on the UI/render thread,
+// so opening or animating over the System Monitor scene cannot hitch the
+// island. Each metric has its own due time (Cpu/Network/Foreground 3 s, Ram/Gpu
+// 5 s, Disks 10 s; legacy HardwareRefreshMs acts as a lower bound). While the
+// scene is not actually on screen the worker waits on g_sysMonitorWake with no
+// timeout at all.
+DWORD WINAPI SystemMonitorThreadProc(void*) {
+    using Clock = std::chrono::steady_clock;
+    auto nowMs = []() -> long long {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+    };
+    enum Metric { kCpu, kRam, kGpu, kDisks, kNet, kForeground, kMetricCount };
+    const Srm::Task tasks[kMetricCount] = {Srm::Task::Cpu, Srm::Task::Ram, Srm::Task::Gpu,
+                                           Srm::Task::Disks, Srm::Task::Network, Srm::Task::Cpu};
+    const unsigned masks[kMetricCount] = {kSysCpu, kSysRam, kSysGpu, kSysDisks, kSysNet, kSysForeground};
+    long long due[kMetricCount] = {};
+    bool wasVisible = false;
+    bool firstCpu = true;
+    for (;;) {
+        const bool visible = g_sysMonitorVisibleCount.load(std::memory_order_relaxed) > 0;
+        HANDLE waits[2] = {g_stopEvent, g_sysMonitorWake};
+        const DWORD waitCount = g_sysMonitorWake ? 2 : 1;
+        if (!visible) {
+            wasVisible = false;
+            const DWORD wr = WaitForMultipleObjects(waitCount, waits, FALSE, INFINITE);
+            if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
+            continue;
+        }
+        const long long now = nowMs();
+        if (!wasVisible) {
+            wasVisible = true;
+            for (long long& d : due) d = now;
+            firstCpu = true;
+            // Drop the stale GetSystemTimes baseline so the first sample after
+            // returning to the scene only establishes a fresh baseline instead
+            // of reporting an average over the whole hidden period.
+            g_prevIdleTime = {};
+            g_prevKernelTime = {};
+            g_prevUserTime = {};
+        }
+        const int legacy = g_sysMonitorLegacyRefreshMs.load(std::memory_order_relaxed);
+        unsigned mask = 0;
+        long long earliest = (std::numeric_limits<long long>::max)();
+        for (int i = 0; i < kMetricCount; ++i) {
+            if (now >= due[i]) {
+                mask |= masks[i];
+                const long long interval = Srm::HardwareIntervalMs(tasks[i], legacy);
+                if (i == kCpu && firstCpu) {
+                    due[i] = now + 1000;  // baseline captured; read the first real load 1 s later
+                    firstCpu = false;
+                } else {
+                    due[i] = now + interval;
+                }
+            }
+            earliest = (std::min)(earliest, due[i]);
+        }
+        if (mask) UpdateSystemSnapshot(mask);
+        const long long waitMs = (std::max)(0LL, earliest - nowMs());
+        const DWORD wr = WaitForMultipleObjects(waitCount, waits, FALSE,
+                                                static_cast<DWORD>((std::min)(waitMs, 600000LL)));
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
+        // A wake event means visibility or the legacy refresh setting changed;
+        // the loop re-reads them and either sleeps or resamples immediately.
+    }
+    return 0;
 }
 
 // Built-in panel brightness (0-100), or -1 when there is no such panel (desktops)
@@ -20606,7 +21755,7 @@ bool ReadClipboardImagePixels(HWND hwnd, BitmapPixels* outPixels, UINT maxDim) {
 }
 
 bool IsLikelyToastWindow(HWND hwnd, const wchar_t* className, const wchar_t* title) {
-    if (hwnd == g_hwnd || !hwnd) {
+    if (IsOverlayWindow(hwnd) || !hwnd) {
         return false;
     }
 
@@ -23523,6 +24672,13 @@ std::wstring DeskTimerStatsText() {
 }
 
 void DeskTimerInstallHooks() {
+    SettingsUI::g_hooks.listMonitors = [] {
+        std::vector<SettingsUI::MonitorOption> out;
+        for (const CachedMonitor& m : GetCachedMonitors()) {
+            out.push_back(SettingsUI::MonitorOption{m.stableId, m.label, m.primary});
+        }
+        return out;
+    };
     SettingsUI::g_hooks.timerPrimary = [] { DeskTimerPrimaryAction(); };
     SettingsUI::g_hooks.timerReset = [] { DeskTimerResetAction(); };
     SettingsUI::g_hooks.timerSkip = [] { DeskTimerSkipAction(); };
@@ -23530,6 +24686,35 @@ void DeskTimerInstallHooks() {
     SettingsUI::g_hooks.timerStatus = [] { return DeskTimerStatusText(); };
     SettingsUI::g_hooks.timerStats = [] { return DeskTimerStatsText(); };
     SettingsUI::g_hooks.clearClipboard = [] { ClipHistoryClear(); };
+    SettingsUI::g_hooks.updateCheck = [] {
+        DeskPulse::Updater::RequestCheck(false);
+        SettingsUI::NotifyUpdaterChanged();
+    };
+    SettingsUI::g_hooks.updateDownload = [] {
+        DeskPulse::Updater::RequestDownload();
+        SettingsUI::NotifyUpdaterChanged();
+    };
+    SettingsUI::g_hooks.updateInstall = [] {
+        const DeskPulse::Updater::View v = DeskPulse::Updater::MakeView();
+        if (!v.readyToInstall) return;
+        const std::wstring text =
+            L"Установить обновление " + v.releaseLine + L"?\n\n" +
+            L"Источник: " + v.sourceLine + L"\n" +
+            v.hashLine + L"\n\n" +
+            L"DeskPulse будет закрыт, текущий EXE сохранён в резервной копии, затем будет "
+            L"запущена новая версия. При неудачном запуске предыдущая версия будет восстановлена. "
+            L"Настройки и данные в %APPDATA%\\DeskPulse сохраняются.\n\nПродолжить установку?";
+        if (MessageBoxW(SettingsUI::g_wnd, text.c_str(), L"Подтверждение установки обновления",
+                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        std::wstring error;
+        if (!DeskPulse::Updater::RequestInstall(&error)) {
+            MessageBoxW(SettingsUI::g_wnd, error.c_str(), L"Установка обновления",
+                        MB_ICONERROR | MB_OK);
+        }
+    };
+    SettingsUI::g_hooks.updateOpenRelease = [] { DeskPulse::Updater::OpenReleasePage(); };
 }
 
 void ToggleEndpointMute() {
@@ -23839,7 +25024,7 @@ void SeekMediaToTicks(int64_t targetTicks, float pendingFraction) {
                                         errorText = L"timeline_after:exception";
                                         break;
                                     }
-                                    const int64_t tolerance = std::max<int64_t>(25000000LL, std::min<int64_t>(endAfter > 0 ? endAfter / 100 : 0, 50000000LL));
+                                    const int64_t tolerance = std::max<int64_t>(10000000LL, std::min<int64_t>(endAfter > 0 ? endAfter / 100 : 0, 20000000LL));
                                     const int64_t distBefore = abs64(posBefore - targetTicks);
                                     const int64_t distAfter = abs64(posAfter - targetTicks);
                                     const int64_t moved = abs64(posAfter - posBefore);
@@ -23909,7 +25094,7 @@ void SeekMediaToTicks(int64_t targetTicks, float pendingFraction) {
             g_layoutDirty = true;
         }
         if (g_mediaRefreshEvent) SetEvent(g_mediaRefreshEvent);
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+        PostToOverlays(WM_APP_NEW_EVENT);
         winrt::uninit_apartment();
     }).detach();
 }
@@ -24003,7 +25188,7 @@ struct WindowSearch {
 
 BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
     auto* search = reinterpret_cast<WindowSearch*>(lParam);
-    if (!IsWindowVisible(hwnd) || hwnd == g_hwnd || GetWindow(hwnd, GW_OWNER)) return TRUE;
+    if (!IsWindowVisible(hwnd) || IsOverlayWindow(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
     const bool sourceMatch = !search->targetApp.empty() && WindowLooksLikeMediaSource(hwnd, search->targetApp);
     if (sourceMatch && !search->fallbackHwnd) search->fallbackHwnd = hwnd;
     if (search->targetTitle.empty()) return TRUE;
@@ -24062,7 +25247,11 @@ void DismissTransientState() {
     g_state.brightness.active = false;
     g_state.capsLock.active = false;
     g_state.device.active = false;
-    g_state.bluetoothDevice.active = false;
+    // A battery alert (especially Critical) must not be dismissed by a click
+    // or the "collapse" action; only a connection toast can be dismissed here.
+    if (g_state.bluetoothDevice.alertLevel == BluetoothAlertLevel::None) {
+        g_state.bluetoothDevice.active = false;
+    }
     g_state.battery.active = false;
     g_transientSceneUntil.store(0.0, std::memory_order_relaxed);
     g_transientExpandedUntil.store(0.0, std::memory_order_relaxed);
@@ -24105,11 +25294,11 @@ constexpr int ClockCharacterIndex(int id) {
     return 0;
 }
 static_assert(kClockCharacterBase + kClockCharacterCount <= kMediaSourceMenuIdBase);
-std::atomic<int> g_clockCharacter{0};
+thread_local std::atomic<int> g_clockCharacter{0};
 constexpr UINT kClockMotionCommand = 95;
 static_assert(kClockCharacterBase + kClockCharacterCount <= kClockMotionCommand);
-std::atomic<bool> g_clockMotion{true};
-std::atomic<bool> g_previewClockMotion{false};
+thread_local std::atomic<bool> g_clockMotion{true};
+thread_local std::atomic<bool> g_previewClockMotion{false};
 
 // The render thread samples a brief reaction at the actual local minute boundary.
 // Only a visible expanded clock requests additional frames.
@@ -24128,7 +25317,7 @@ struct ClockReaction {
         return {};
     }
 };
-ClockReaction g_clockReaction;
+thread_local ClockReaction g_clockReaction;
 
 // Lyrics sync submenu: +0 header (disabled), +1..+3 earlier 10/50/250, +4..+6 later 10/50/250, +7 reset.
 static constexpr UINT kLyricsSyncMenuIdBase = 60;
@@ -24218,6 +25407,39 @@ void ShowMediaSourcePopup(HWND hwnd, POINT screenPoint) {
     ApplyMediaSourceMenuCommand(cmd, items);
 }
 
+// Scene submenu commands: built from the unified scene registry in the user's
+// saved order. Every scene stays visible (even when disabled) so it can be
+// re-enabled or its settings page opened.
+static constexpr UINT kSceneMenuIdBase = 600;
+static constexpr UINT kSceneMenuStride = 4;
+
+static void SettingsApplyCallback() {
+    WhTool_ModSettingsChanged();
+    PostToOverlays(WM_APP + 0x443);
+}
+
+// Routes a settings request to the single tray-owner process. When the
+// request comes from another overlay process it is sent via versioned
+// WM_COPYDATA; the owner activates its existing window and switches page
+// without discarding the unsaved draft.
+static void OpenSettingsPage(HWND requester, int page) {
+    HWND tray = FindWindowW(L"DeskPulse.TrayWindow", nullptr);
+    if (tray) {
+        SettingsUI::RouteRequest req{SettingsUI::kRouteIpcVersion, static_cast<DWORD>(page < 0 ? 0 : page)};
+        COPYDATASTRUCT cds{};
+        cds.dwData = SettingsUI::kRouteCopyDataMagic;
+        cds.cbData = static_cast<DWORD>(sizeof(req));
+        cds.lpData = &req;
+        DWORD_PTR result = 0;
+        if (SendMessageTimeoutW(tray, WM_COPYDATA, reinterpret_cast<WPARAM>(requester),
+                                reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &result) &&
+            result == 1) {
+            return;
+        }
+    }
+    SettingsUI::Open(requester, SettingsApplyCallback, page);
+}
+
 void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     HMENU menu = CreatePopupMenu();
 
@@ -24277,16 +25499,27 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(cMenu), L"Цвет");
     }
 
-    // Вкладки / сцены
+    // Сцены: all eight registry scenes in the user's saved order, each with
+    // "Открыть сцену" (enabled scenes only), "Настройки…" (always) and a
+    // re-enable/disable switch. Disabled scenes remain visible here.
     {
-        const Settings s = GetSettingsCopy();
-        HMENU tabsMenu = CreatePopupMenu();
-        AppendMenuW(tabsMenu, MF_STRING | (s.media ? MF_CHECKED : 0), 90, L"Медиаплеер (музыка)");
-        AppendMenuW(tabsMenu, MF_STRING | (s.weather ? MF_CHECKED : 0), 92, L"Погода");
-        AppendMenuW(tabsMenu, MF_STRING | (s.hardwareMonitorModule ? MF_CHECKED : 0), 93, L"CPU / мониторинг");
-        AppendMenuW(tabsMenu, MF_STRING | (s.bluetoothTab ? MF_CHECKED : 0), 94, L"Bluetooth");
-        AppendMenuW(tabsMenu, MF_STRING | (s.volume ? MF_CHECKED : 0), 95, L"Громкость");
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tabsMenu), L"Вкладки / сцены");
+        const std::vector<Scenes::Id> order = Scenes::ParseOrder(WhCompat::GetString(L"Modules.TabOrder"));
+        HMENU scenesMenu = CreatePopupMenu();
+        for (size_t i = 0; i < order.size(); ++i) {
+            const Scenes::SceneDef& def = Scenes::Def(order[i]);
+            const std::wstring stored = WhCompat::GetString(def.toggleKey);
+            const bool enabled = stored.empty()
+                ? def.defaultEnabled
+                : !(_wcsicmp(stored.c_str(), L"0") == 0 || _wcsicmp(stored.c_str(), L"false") == 0);
+            const UINT base = kSceneMenuIdBase + static_cast<UINT>(i) * kSceneMenuStride;
+            HMENU sub = CreatePopupMenu();
+            AppendMenuW(sub, MF_STRING | (enabled ? 0 : (MF_GRAYED | MF_DISABLED)), base, L"Открыть сцену");
+            AppendMenuW(sub, MF_STRING, base + 1, L"Настройки…");
+            AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(sub, MF_STRING, base + 2, enabled ? L"Отключить сцену" : L"Включить сцену");
+            AppendMenuW(scenesMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), def.title);
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(scenesMenu), L"Сцены");
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -24297,12 +25530,50 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
 
     SetForegroundWindow(hwnd);
     DwmBackdrop::EnsureBehind(hwnd);
-    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA,
                                    screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DwmBackdrop::EnsureBehind(hwnd);
     g_layoutDirty = true;
+
+    // Scene registry commands (submenu per scene, all eight in saved order).
+    if (cmd >= kSceneMenuIdBase && cmd < kSceneMenuIdBase + 8 * kSceneMenuStride) {
+        const size_t index = (cmd - kSceneMenuIdBase) / kSceneMenuStride;
+        const UINT action = (cmd - kSceneMenuIdBase) % kSceneMenuStride;
+        const std::vector<Scenes::Id> order = Scenes::ParseOrder(WhCompat::GetString(L"Modules.TabOrder"));
+        if (index >= order.size()) return;
+        const Scenes::SceneDef& def = Scenes::Def(order[index]);
+        if (action == 1) {
+            OpenSettingsPage(hwnd, static_cast<int>(def.settingsPage));
+            return;
+        }
+        const std::wstring stored = WhCompat::GetString(def.toggleKey);
+        const bool enabled = stored.empty()
+            ? def.defaultEnabled
+            : !(_wcsicmp(stored.c_str(), L"0") == 0 || _wcsicmp(stored.c_str(), L"false") == 0);
+        if (action == 2) {
+            const wchar_t* value = enabled ? L"0" : L"1";
+            WhCompat::SetString(def.toggleKey, value);
+            if (def.id == Scenes::Id::DeskTimer && enabled) DeskTimerResetAction();
+            WhCompat::Save();
+            SettingsUI::BroadcastSetting(def.toggleKey, value);
+            LoadSettings();
+            g_layoutDirty = true;
+            TriggerNudge();
+            return;
+        }
+        if (action == 0) {
+            if (!enabled) return;  // disabled scenes cannot be opened until re-enabled
+            TabKind kind = TabKind::Watch;
+            if (ParseStableTabKind(def.stableId, &kind)) {
+                SelectSceneKind(kind, true);
+                PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+            }
+            return;
+        }
+        return;
+    }
 
     // Theme ids are a contiguous range rather than individual cases, so adding a
     // palette to kThemePalettes needs no change here.
@@ -24429,12 +25700,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
             LoadSettings();
             break;
         case 9: {
-            SettingsUI::Open(hwnd, [](){
-                void WhTool_ModSettingsChanged();
-                WhTool_ModSettingsChanged();
-                HWND ov = FindWindowW(L"DeskPulse.Overlay", nullptr);
-                if (ov) PostMessageW(ov, WM_APP + 0x443, 0, 0);
-            });
+            OpenSettingsPage(hwnd, 0);
             break;
         }
         case kShapeMenuIdBase:
@@ -26127,6 +27393,11 @@ class Renderer {
 
         DrawPillSurface(rect, radius, activity.kind, settings);
 
+        if (activity.kind == IslandKind::Bluetooth &&
+            state.bluetoothDevice.alertLevel != BluetoothAlertLevel::None) {
+            DrawBluetoothAlertChrome(rect, radius, state.bluetoothDevice.alertLevel, now, settings);
+        }
+
         if (activity.kind == IslandKind::BatteryLow) {
             const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(now * 2.0 * 3.14159265 * 2.1));
             redBrush_->SetOpacity(0.45f + 0.45f * pulse);
@@ -26609,6 +27880,42 @@ class Renderer {
                                                      rect.right - 0.5f, rect.bottom - 0.5f);
                 DrawIslandShape(borderRect, radius, settings.w11Style, settings.notchStyle, border, strokeWidth);
             }
+        }
+    }
+
+    // Visual hierarchy for the three wireless battery alert levels:
+    // Warning = amber outline; Low = stronger orange-red outline + tint;
+    // Critical = pulsing red outline + tint. Drawn over the pill surface and
+    // below the alert text so existing themes/animations stay intact.
+    void DrawBluetoothAlertChrome(D2D1_RECT_F rect, float radius, BluetoothAlertLevel level,
+                                  double now, const Settings& settings) {
+        if (level == BluetoothAlertLevel::None) return;
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(now * 2.0 * 3.14159265 * 1.7));
+        D2D1_COLOR_F color = D2D1::ColorF(1.0f, 0.62f, 0.04f, 1.0f);
+        float fillAlpha = 0.0f;
+        float strokeAlpha = 0.50f;
+        float strokeWidth = 1.4f;
+        if (level == BluetoothAlertLevel::Low) {
+            color = D2D1::ColorF(1.0f, 0.36f, 0.14f, 1.0f);
+            fillAlpha = 0.10f;
+            strokeAlpha = 0.78f;
+            strokeWidth = 1.8f;
+        } else if (level == BluetoothAlertLevel::Critical) {
+            color = D2D1::ColorF(1.0f, 0.23f, 0.18f, 1.0f);
+            fillAlpha = 0.14f + 0.07f * pulse;
+            strokeAlpha = 0.70f + 0.30f * pulse;
+            strokeWidth = 2.4f;
+        }
+        const float opacity = Clamp(settingsOpacity_, 0.0f, 1.0f);
+        if (fillAlpha > 0.001f) {
+            if (ID2D1SolidColorBrush* fill = AcquireBrush(WithAlpha(color, fillAlpha * opacity))) {
+                FillIslandShape(rect, radius, settings.w11Style, settings.notchStyle, fill);
+            }
+        }
+        if (ID2D1SolidColorBrush* stroke = AcquireBrush(WithAlpha(color, strokeAlpha * opacity))) {
+            D2D1_RECT_F borderRect = D2D1::RectF(rect.left + 0.75f, rect.top + 0.75f,
+                                                 rect.right - 0.75f, rect.bottom - 0.75f);
+            DrawIslandShape(borderRect, radius, settings.w11Style, settings.notchStyle, stroke, strokeWidth);
         }
     }
 
@@ -34748,8 +36055,78 @@ class Renderer {
         textBrush_->SetOpacity(0.90f);
     }
 
+    // Battery alert card: severity title on the first line, "charge the
+    // device: <name> — <percent>%" on the second. No countdown bar: these
+    // alerts are persistent (Warning/Low until hover-acknowledged, Critical
+    // until charging is confirmed).
+    void DrawBluetoothBatteryAlert(const SharedState& state, D2D1_RECT_F rect) {
+        const BluetoothDeviceSnapshot& snap = state.bluetoothDevice;
+        const bool critical = snap.alertLevel == BluetoothAlertLevel::Critical;
+        const bool low = snap.alertLevel == BluetoothAlertLevel::Low;
+        D2D1_COLOR_F alertColor = D2D1::ColorF(1.0f, 0.62f, 0.04f, 1.0f);  // first warning: amber
+        if (low) alertColor = D2D1::ColorF(1.0f, 0.36f, 0.14f, 1.0f);
+        if (critical) alertColor = D2D1::ColorF(1.0f, 0.23f, 0.18f, 1.0f);
+
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+        const float badgeSz = (rect.bottom - rect.top) - 16.0f;
+        const D2D1_RECT_F badge = D2D1::RectF(rect.left + 14.0f, cy - badgeSz * 0.5f,
+                                              rect.left + 14.0f + badgeSz, cy + badgeSz * 0.5f);
+        const float br = badgeSz * 0.32f;
+        if (ID2D1SolidColorBrush* badgeBg = AcquireBrush(MixColor(material_.raisedStrong, alertColor,
+                                                                 (low || critical) ? 0.30f : 0.20f))) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(badge, br, br), badgeBg);
+        }
+        DrawBluetoothCategoryIcon(badge, snap.category);
+        if (ID2D1SolidColorBrush* dot = AcquireBrush(alertColor)) {
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badge.right - 4.0f, badge.bottom - 4.0f),
+                                               4.5f, 4.5f), dot);
+        }
+
+        const float tx = badge.right + 12.0f;
+        const float right = rect.right - 14.0f;
+        const wchar_t* titleW = critical ? L"Критический заряд!"
+                              : low      ? L"Низкий заряд устройства"
+                                         : L"Низкий заряд";
+        std::wstring title = titleW;
+        if (snap.alertCount > 1) {
+            title += L"  ·  ещё " + std::to_wstring(snap.alertCount - 1);
+        }
+        const std::wstring device = snap.deviceName.empty() ? std::wstring(L"Bluetooth Device") : snap.deviceName;
+        const int pct = snap.batteryPercent >= 0 ? snap.batteryPercent : 0;
+        std::wstring detail = critical ? L"Срочно зарядите устройство: " : L"Зарядите устройство: ";
+        detail += device;
+        detail += L" — " + std::to_wstring(pct) + L"%";
+
+        textBrush_->SetOpacity(1.0f);
+        if (textFormat_) {
+            textFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            textFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            if (ID2D1SolidColorBrush* titleBrush = AcquireBrush(alertColor)) {
+                target_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), textFormat_.Get(),
+                                   D2D1::RectF(tx, rect.top + 8.0f, right, rect.top + 29.0f), titleBrush,
+                                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+        if (smallTextFormat_) {
+            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            textBrush_->SetOpacity(0.96f);
+            target_->DrawTextW(detail.c_str(), static_cast<UINT32>(detail.size()), smallTextFormat_.Get(),
+                               D2D1::RectF(tx, rect.top + 31.0f, right, rect.top + 51.0f), textBrush_.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
+        mutedBrush_->SetOpacity(0.58f);
+        textBrush_->SetOpacity(0.96f);
+    }
+
     void DrawBluetoothDevice(const SharedState& state, D2D1_RECT_F rect) {
         if (rect.bottom - rect.top < 24.0f || rect.right - rect.left < 140.0f) return;
+        if (state.bluetoothDevice.alertLevel != BluetoothAlertLevel::None) {
+            DrawBluetoothBatteryAlert(state, rect);
+            return;
+        }
         const double now = NowSeconds();
         const bool lowAlert = state.bluetoothDevice.lowAlert;
         const float ttl = lowAlert ? 5.0f : 4.0f;
@@ -35959,8 +37336,14 @@ Activity ActivityForKind(IslandKind kind, const Settings& settings, const Shared
             activity.height = 50.0f;
             break;
         case IslandKind::Bluetooth:
-            activity.width = 280.0f;
-            activity.height = 54.0f;
+            if (state.bluetoothDevice.alertLevel != BluetoothAlertLevel::None) {
+                // Battery alert: wider two-line card with severity, device and percent.
+                activity.width = 400.0f;
+                activity.height = 64.0f;
+            } else {
+                activity.width = 280.0f;
+                activity.height = 54.0f;
+            }
             break;
         case IslandKind::Timer:
             activity.width = 260.0f;
@@ -36043,9 +37426,16 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
     if (state.device.active && now < state.device.expiresAt) {
         activities.push_back(IslandKind::Device);
     }
-    if ((settings.bluetoothIndicator || (state.bluetoothDevice.lowAlert && settings.bluetoothLowBattery)) &&
-        state.bluetoothDevice.active && now < state.bluetoothDevice.expiresAt) {
-        activities.push_back(IslandKind::Bluetooth);
+    // Battery alerts are persistent (no time expiry): Warning/Low until
+    // acknowledged by hover + leaving the island, Critical until charging is
+    // confirmed. They are independent of the compact Bluetooth indicator and
+    // of "show battery in scene"; only the notification toggle gates them.
+    {
+        const BluetoothDeviceSnapshot& bt = state.bluetoothDevice;
+        const bool batteryAlert = bt.active && bt.alertLevel != BluetoothAlertLevel::None && settings.bluetoothLowBattery;
+        const bool connectionToast = bt.active && bt.alertLevel == BluetoothAlertLevel::None &&
+                                     now < bt.expiresAt && settings.bluetoothIndicator;
+        if (batteryAlert || connectionToast) activities.push_back(IslandKind::Bluetooth);
     }
     if (settings.doNotDisturbIndicator && state.doNotDisturb.active &&
         now < state.doNotDisturb.expiresAt) {
@@ -36122,10 +37512,8 @@ static void PublishLockToggles() {
     const int state = ReadLockToggles();
     const int previous = std::exchange(lastLockToggles, state);
     if (previous < 0 || previous == state) return;
-    if (HWND hwnd = g_hwnd) {
-        if ((previous ^ state) & 1) PostMessageW(hwnd, WM_APP_CAPSLOCK, VK_CAPITAL, state);
-        if ((previous ^ state) & 2) PostMessageW(hwnd, WM_APP_CAPSLOCK, VK_NUMLOCK, state);
-    }
+    if ((previous ^ state) & 1) PostToOverlays(WM_APP_CAPSLOCK, VK_CAPITAL, state);
+    if ((previous ^ state) & 2) PostToOverlays(WM_APP_CAPSLOCK, VK_NUMLOCK, state);
 }
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
@@ -36136,12 +37524,12 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
             const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
             if (ctrl && !alt && !shift && kbd && kbd->vkCode == 'C') {
-                if (HWND hwnd = g_hwnd) PostMessageW(hwnd, WM_APP_TRAY_COPY, 0, 0);
+                PostToOverlays(WM_APP_TRAY_COPY);
                 return 1;
             }
             if (ctrl && !alt && !shift && kbd && kbd->vkCode == 'V' &&
                 IsClipboardFormatAvailable(CF_HDROP)) {
-                if (HWND hwnd = g_hwnd) PostMessageW(hwnd, WM_APP_TRAY_PASTE, 0, 0);
+                PostToOverlays(WM_APP_TRAY_PASTE);
                 return 1;
             }
         }
@@ -36175,7 +37563,7 @@ DWORD WINAPI KeyboardThreadProc(void*) {
     // Bounded by the stop event rather than an open-ended Sleep loop, so an early
     // unload cannot leave this spinning while waiting for a window that is never
     // going to appear.
-    while (!g_hwnd && WaitForSingleObject(g_stopEvent, 10) == WAIT_TIMEOUT) {
+    while (!AnyOverlayHwnd() && WaitForSingleObject(g_stopEvent, 10) == WAIT_TIMEOUT) {
     }
 
     lastLockToggles = ReadLockToggles();
@@ -36237,24 +37625,24 @@ void RouteDashboardWheel(bool active) {
 LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM msg, LPARAM param) {
     if (code == HC_ACTION && msg == WM_MOUSEWHEEL && g_routeDashboardWheel.load()) {
         const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(param);
-        HWND hwnd = g_hwnd;
-        if (hwnd && !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT)) {
-            const PillClientRect r = g_pillClientRect;
-            POINT cpt = info->pt;
-            ScreenToClient(hwnd, &cpt);
-            const bool inPill = r.valid && cpt.x >= r.left && cpt.x <= r.right && cpt.y >= r.top && cpt.y <= r.bottom;
-            const bool over = (WindowFromPoint(info->pt) == hwnd) || inPill;
-            if (over &&
-                PostMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, HIWORD(info->mouseData)),
-                             MAKELPARAM(info->pt.x, info->pt.y))) return 1;
+        HWND hwnd = OverlayAtPillPoint(info->pt);
+        if (!hwnd) {
+            HWND under = WindowFromPoint(info->pt);
+            if (under && IsOverlayWindow(under) &&
+                !(GetWindowLongPtrW(under, GWL_EXSTYLE) & WS_EX_TRANSPARENT)) {
+                hwnd = under;
+            }
         }
+        if (hwnd &&
+            PostMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, HIWORD(info->mouseData)),
+                         MAKELPARAM(info->pt.x, info->pt.y))) return 1;
     }
     return CallNextHookEx(g_mouseHook, code, msg, param);
 }
 
 
 DWORD WINAPI MouseThreadProc(void*) {
-    while (!g_hwnd && WaitForSingleObject(g_stopEvent, 10) == WAIT_TIMEOUT) {
+    while (!AnyOverlayHwnd() && WaitForSingleObject(g_stopEvent, 10) == WAIT_TIMEOUT) {
     }
 
     bool quit = false;
@@ -36458,7 +37846,7 @@ void SetFileTrayStatus(std::wstring text, bool error, double seconds) {
         g_trayStatusError = error;
     }
     g_layoutDirty = true;
-    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+    PostToOverlays(WM_APP_NEW_EVENT);
 }
 
 DWORD CALLBACK TrayCopyProgress(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER,
@@ -36675,7 +38063,7 @@ DWORD WINAPI TrayCopyThreadProc(void*) {
                         }
                         g_trayCopyHadError.store(false, std::memory_order_relaxed);
                         g_layoutDirty = true;
-                        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+                        PostToOverlays(WM_APP_NEW_EVENT);
                     }
                 }
             }
@@ -36749,7 +38137,7 @@ void QueueTrayStorageCopies(const std::vector<std::wstring>& paths) {
         }
         if (g_trayCopyEvent) SetEvent(g_trayCopyEvent);
         g_layoutDirty = true;
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+        PostToOverlays(WM_APP_NEW_EVENT);
     }
     if (hadInvalid) SetFileTrayStatus(L"Ошибка добавления", true, 4.0);
 }
@@ -37625,7 +39013,9 @@ DWORD WINAPI ClipCopyThreadProc(void*) {
             payload->dib.clear();
             payload->png.clear();  // the file itself can still be pasted
         }
-        HWND hwnd = ::g_hwnd;
+        // Only the primary overlay window applies the finished clipboard payload;
+        // broadcasting the same pointer would double-free it.
+        HWND hwnd = PrimaryOverlayHwnd();
         if (!hwnd || !PostMessageW(hwnd, WM_APP_CLIPBOARD_READY, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
     }
     if (SUCCEEDED(co)) CoUninitialize();
@@ -38230,7 +39620,7 @@ void ClipHistoryCapture(HWND hwnd) {
         g_clipFlashUntil.store(until, std::memory_order_relaxed);
         LocalTransfer::SetPill(DropMode::Info, fileSummary, L"Added to Clipboard History", kPillSec);
         TriggerNudge();
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_NEW_EVENT, 0, 0);
+        PostToOverlays(WM_APP_NEW_EVENT);
     }
 }
 
@@ -38807,7 +40197,7 @@ void PruneYesterday() {
     g_layoutDirty = true;
 }
 
-void DashboardWorker(HWND hwnd) {
+void DashboardWorker(HWND) {
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const HANDLE events[] = {g_stopEvent, g_historyWake, g_privacyWake};
     for (;;) {
@@ -38824,7 +40214,9 @@ void DashboardWorker(HWND hwnd) {
         if (event == WAIT_OBJECT_0 || event == WAIT_FAILED) break;
         try {
             if (CurrentSettings()->clipboardTab) PruneYesterday();
-            if (event == WAIT_OBJECT_0 + 1) ClipHistoryCapture(hwnd);
+            if (event == WAIT_OBJECT_0 + 1) {
+                if (HWND target = AnyOverlayHwnd()) ClipHistoryCapture(target);
+            }
             if (event == WAIT_OBJECT_0 + 2) UpdatePrivacyIndicators();
         } catch (...) {
             Wh_Log(L"Skipped unavailable clipboard or privacy data");
@@ -38836,10 +40228,10 @@ void DashboardWorker(HWND hwnd) {
 // File Tray tooltip: a tiny owned no-activate popup. A native tooltip control
 // refuses tools on the layered overlay in this standalone process, so the full
 // file name is painted here with the same dark rounded look as the island.
-HWND g_trayTooltip = nullptr;
-std::wstring g_trayTooltipText;
-int g_trayTooltipRow = -1;
-HFONT g_trayTipFont = nullptr;
+thread_local HWND g_trayTooltip = nullptr;
+thread_local std::wstring g_trayTooltipText;
+thread_local int g_trayTooltipRow = -1;
+thread_local HFONT g_trayTipFont = nullptr;
 
 LRESULT CALLBACK TrayTipWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -38938,18 +40330,29 @@ void HideFileTrayTooltip(HWND) {
     if (g_trayTooltip) ShowWindow(g_trayTooltip, SW_HIDE);
 }
 
+bool RefreshOverlayThreadSettings();  // defined below, used by WM_DPICHANGED
+
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_APP_EXIT_FOR_UPDATE) {
+        // Sent by the update installer to every DeskPulse overlay process:
+        // stop all worker threads and quit this process's main loop.
+        if (g_stopEvent) SetEvent(g_stopEvent);
+        if (g_mainThreadId && g_mainThreadId != GetCurrentThreadId()) {
+            PostThreadMessageW(g_mainThreadId, WM_QUIT, 0, 0);
+        }
+        return 0;
+    }
     const auto eventSettings = CurrentSettings();
     const Settings& settings = *eventSettings;
-    static POINT s_touchStart = {0, 0};
-    static ULONGLONG s_touchStartTime = 0;
-    static bool s_trayPressActive = false;   // left button went down on a File Tray row
-    static POINT s_trayPressPt = {0, 0};
-    static std::vector<std::wstring> s_trayPressPaths;
-    static bool s_clipPressActive = false;   // left button went down on a Clipboard files row
-    static POINT s_clipPressPt = {0, 0};
-    static uint64_t s_clipPressId = 0;
-    static std::vector<std::wstring> s_clipPressPaths;
+    thread_local POINT s_touchStart = {0, 0};
+    thread_local ULONGLONG s_touchStartTime = 0;
+    thread_local bool s_trayPressActive = false;   // left button went down on a File Tray row
+    thread_local POINT s_trayPressPt = {0, 0};
+    thread_local std::vector<std::wstring> s_trayPressPaths;
+    thread_local bool s_clipPressActive = false;   // left button went down on a Clipboard files row
+    thread_local POINT s_clipPressPt = {0, 0};
+    thread_local uint64_t s_clipPressId = 0;
+    thread_local std::vector<std::wstring> s_clipPressPaths;
     switch (msg) {
         case WM_COPYDATA: {
             // Live settings preview from the Settings window (may be another
@@ -38969,42 +40372,30 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 std::lock_guard<std::mutex> lock(WhCompat::Mutex());
                 WhCompat::Store()[std::wstring(data, keyLen)] = std::wstring(data + valueStart, valueLen);
             }
-            LoadSettings();
-            g_layoutDirty = true;
-            PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+            if (IsPrimaryOverlayHwnd(hwnd)) {
+                LoadSettings();
+                g_layoutDirty = true;
+                PostToOverlays(WM_APP_NEW_EVENT);
+            }
             return TRUE;
         }
         case WM_APP_RELOAD_SETTINGS: {
-            // WhCompat::Load() replaces the whole in-memory store with the file.
-            // The monitor a given instance belongs to is a per-process value
-            // ("--monitor N"), never stored on disk, so carry it across the load.
-            std::wstring monitorOverride;
-            {
-                std::lock_guard<std::mutex> lock(WhCompat::Mutex());
-                auto it = WhCompat::Store().find(L"Appearance.TargetMonitor");
-                if (it != WhCompat::Store().end()) monitorOverride = it->second;
-            }
+            // Single process, shared store: only one overlay reloads and wakes all.
+            if (!IsPrimaryOverlayHwnd(hwnd)) return 0;
             WhCompat::Load();
-            if (!monitorOverride.empty()) {
-                std::lock_guard<std::mutex> lock(WhCompat::Mutex());
-                WhCompat::Store()[L"Appearance.TargetMonitor"] = monitorOverride;
-            }
             LoadSettings();
             g_layoutDirty = true;
-            PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+            PostToOverlays(WM_APP_NEW_EVENT);
             return 0;
         }
-        case WM_CREATE:
-            AddClipboardFormatListener(hwnd);
+        case WM_CREATE: {
+            // App-wide clipboard/shell/toast listeners are attached after
+            // CreateWindowExW returns (when the window is registered and its
+            // role is known); see RenderThreadProc.
             EnsureFileTrayTooltip(hwnd);
-            if (g_shellHookMessage == 0) g_shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
-            if (g_taskbarCreatedMessage == 0) g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
-            RegisterShellHookWindow(hwnd);
-            g_toastShowHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
-                nullptr, ToastWindowShown, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
             // File Tray (#33). An OLE drop target (instead of DragAcceptFiles) so the
-            // island can react while a drag is still hovering. The module being off is
-            // handled inside TrayDropTarget::DragEnter.
+            // island can react while a drag is still hovering. Every monitor window
+            // accepts drops; the module switch is handled inside TrayDropTarget.
             {
                 g_oleInitialized = SUCCEEDED(OleInitialize(nullptr));
                 ComPtr<IDropTarget> dropTarget;
@@ -39015,8 +40406,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             }
             return 0;
+        }
 
-        case WM_DESTROY:
+        case WM_DESTROY: {
+            const bool appWide = t_overlay && t_overlay->primaryRole;
             HideFileTrayTooltip(hwnd);
             if (g_trayTooltip) {
                 DestroyWindow(g_trayTooltip);
@@ -39027,10 +40420,14 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 OleUninitialize();
                 g_oleInitialized = false;
             }
-            if (g_toastShowHook) UnhookWinEvent(std::exchange(g_toastShowHook, nullptr));
-            RemoveClipboardFormatListener(hwnd);
-            DeregisterShellHookWindow(hwnd);
+            if (appWide) {
+                if (g_toastShowHook) UnhookWinEvent(std::exchange(g_toastShowHook, nullptr));
+                RemoveClipboardFormatListener(hwnd);
+                DeregisterShellHookWindow(hwnd);
+                g_hotkeyRegistered = false;  // window destruction releases its hotkeys
+            }
             return 0;
+        }
 
         // Both of these touch the window from the thread that owns it, the only
         // thread allowed to bind a hot key to it or reshape it.
@@ -39388,6 +40785,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     const float fraction = MediaScrubFractionFromContent(cp);
                     if (g_mediaCanSeek.load(std::memory_order_relaxed) && fraction >= 0.0f) {
                         g_scrubDragFraction.store(fraction, std::memory_order_relaxed);
+                        g_mediaUserScrubActive.store(true, std::memory_order_relaxed);
                         g_scrubbing = true;
                         g_lastLiveSeekTime = 0.0;
                         SetCapture(hwnd);
@@ -39401,14 +40799,15 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     const MediaContentPoint vp = MediaContentFromClient(xPos, yPos);
                     const float volFrac = VolumeSliderFractionAt(vp);
                     if (volFrac >= 0.0f) {
-                        g_volumeSceneDragging = true;
-                        g_lastVolumeSceneApply = 0.0;
                         s_touchStartTime = 0;  // slider interaction is never a tab swipe
                         {
                             std::lock_guard lock(g_stateMutex);
                             g_state.volume.active = false;  // keep the Volume scene, do not swap to the OSD pill
                         }
-                        AudioScene::SetMasterPercent(static_cast<int>(volFrac * 100.0f + 0.5f));
+                        t_volumeDragAppliedPercent = -1;
+                        g_volumeSceneDragging = true;
+                        g_lastVolumeSceneApply = 0.0;
+                        ApplyVolumeSliderPercent(VolumePercentFromFraction(volFrac), true);
                         SetCapture(hwnd);
                         g_layoutDirty = true;
                         return 0;
@@ -39489,19 +40888,19 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
 
             // Volume scene: keep tracking the slider even if the cursor drifts
-            // vertically off the bar, clamped to 0..100%.
+            // vertically off the bar, clamped to 0..100%. The knob previews every
+            // move; hardware writes are coalesced and the release commits the final value.
             if (g_volumeSceneDragging.load(std::memory_order_relaxed)) {
                 const MediaContentPoint vp = MediaContentFromClient(xPos, yPos);
                 if (vp.valid) {
                     const float frac = Clamp((vp.x - VolumeLayout::kOutSliderLeft) /
                                                  (VolumeLayout::kOutSliderRight - VolumeLayout::kOutSliderLeft),
                                              0.0f, 1.0f);
-                    const double now = NowSeconds();
-                    if (now - g_lastVolumeSceneApply.load(std::memory_order_relaxed) >= 0.05) {
-                        g_lastVolumeSceneApply.store(now, std::memory_order_relaxed);
-                        AudioScene::SetMasterPercent(static_cast<int>(frac * 100.0f + 0.5f));
+                    const int pct = VolumePercentFromFraction(frac);
+                    if (pct != t_volumeDragPercent) {
+                        ApplyVolumeSliderPercent(pct, false);
+                        g_layoutDirty = true;
                     }
-                    g_layoutDirty = true;
                 }
                 return 0;
             }
@@ -39694,10 +41093,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (reinterpret_cast<HWND>(lParam) != hwnd) {
                 s_clipPressActive = false;
                 s_clipPressPaths.clear();
-                if (g_volumeSceneDragging.exchange(false)) {
+                if (g_volumeSceneDragging.load(std::memory_order_relaxed)) {
+                    FinishVolumeSliderDrag(true);
                     g_layoutDirty = true;
                 }
                 if (g_scrubbing.exchange(false)) {
+                    g_mediaUserScrubActive.store(false, std::memory_order_relaxed);
                     g_layoutDirty = true;
                 }
                 if (g_pressedMediaButton.exchange(-1) != -1) {
@@ -39712,11 +41113,22 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_LBUTTONUP:
             {
                 if (g_volumeSceneDragging.load(std::memory_order_relaxed)) {
-                    // The drag already applied every movement (throttled in
-                    // WM_MOUSEMOVE); the release must not re-derive a fraction
-                    // from a possibly stale hit-test (a volume change can swap
-                    // the pill's layout in between).
-                    g_volumeSceneDragging = false;
+                    // Re-derive the final fraction from the release coordinates:
+                    // the last WM_MOUSEMOVE can arrive after (or be coalesced
+                    // with) the release, and the throttled hardware write may
+                    // be one move behind. Commit exactly where the user let go.
+                    const MediaContentPoint vp = MediaContentFromClient(GET_X_LPARAM(lParam),
+                                                                        GET_Y_LPARAM(lParam));
+                    if (vp.valid && vp.height > MediaLayout::kExpandedMinHeight) {
+                        const float frac = Clamp((vp.x - VolumeLayout::kOutSliderLeft) /
+                                                     (VolumeLayout::kOutSliderRight - VolumeLayout::kOutSliderLeft),
+                                                 0.0f, 1.0f);
+                        const int pct = VolumePercentFromFraction(frac);
+                        if (pct != t_volumeDragPercent) {
+                            ApplyVolumeSliderPercent(pct, false);
+                        }
+                    }
+                    FinishVolumeSliderDrag(true);
                     ReleaseCapture();
                     g_layoutDirty = true;
                     s_touchStartTime = 0;  // a slider drag is not a tab swipe
@@ -39726,7 +41138,17 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     g_scrubbing = false;
                     ReleaseCapture();
 
-                    const float finalFraction = Clamp(g_scrubDragFraction.load(std::memory_order_relaxed), 0.0f, 1.0f);
+                    // Prefer the release point itself: a fast drag can coalesce
+                    // the last WM_MOUSEMOVE with WM_LBUTTONUP, so relying only
+                    // on the stored drag fraction would seek to a slightly older
+                    // position than where the user let go.
+                    float finalFraction = Clamp(g_scrubDragFraction.load(std::memory_order_relaxed), 0.0f, 1.0f);
+                    const MediaContentPoint releaseCp = MediaContentFromClient(GET_X_LPARAM(lParam),
+                                                                               GET_Y_LPARAM(lParam));
+                    if (releaseCp.valid) {
+                        const float releaseFraction = MediaScrubFractionUnbounded(releaseCp);
+                        if (releaseFraction >= 0.0f) finalFraction = Clamp(releaseFraction, 0.0f, 1.0f);
+                    }
                     int64_t endTicks = 0;
                     {
                         std::lock_guard lock(g_stateMutex);
@@ -39738,6 +41160,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         // timeline only after the source reports the new position.
                         SeekMediaToTicks(targetTicks, finalFraction);
                     }
+                    g_mediaUserScrubActive.store(false, std::memory_order_relaxed);
                     g_layoutDirty = true;
                     return 0;
                 }
@@ -40165,9 +41588,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             // every notch counts and touchpads (many small deltas) work properly.
             // The spring is interruptible, so a step never has to wait for the
             // previous one to finish.
-            static int s_wheelAccum = 0;
-            static ULONGLONG s_lastWheelEvent = 0;
-            static ULONGLONG s_lastWheelStep = 0;
+            thread_local int s_wheelAccum = 0;
+            thread_local ULONGLONG s_lastWheelEvent = 0;
+            thread_local ULONGLONG s_lastWheelStep = 0;
 
             const ULONGLONG wheelNow = GetTickCount64();
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -40191,8 +41614,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
 
                 if (trayCount > FileTrayRestCapacity() && FileTrayListHitTest(wheelCp)) {
-                    static int s_trayWheelAccum = 0;
-                    static ULONGLONG s_trayGestureTick = 0;
+                    thread_local int s_trayWheelAccum = 0;
+                    thread_local ULONGLONG s_trayGestureTick = 0;
 
                     const int dir = delta > 0 ? -1 : 1;  // wheel up = toward the newest files
                     const int offset = FileTrayScrollOffset(trayCount);
@@ -40279,10 +41702,19 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
-        case WM_DPICHANGED:
-        case WM_DISPLAYCHANGE: {
+        case WM_DPICHANGED: {
+            RefreshOverlayThreadSettings();
             g_layoutDirty = true;
             g_forceFullPaint = true;
+            PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+            return 0;
+        }
+        case WM_DISPLAYCHANGE: {
+            // Resolution/arrangement/topology changed: repaint and let the
+            // overlay manager reconcile which monitors need overlay windows.
+            g_layoutDirty = true;
+            g_forceFullPaint = true;
+            SignalOverlaySync();
             PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
             return 0;
         }
@@ -40315,9 +41747,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     g_layoutDirty = true;
                     if (g_fullscreenOverrideVisible.load()) {
                         g_manuallyHidden = false;
+                        g_autoHiddenParked = false;
                         g_hotkeyUnhideUntil.store(NowSeconds() + (settings.autoHideIdleSeconds > 0 ? settings.autoHideIdleSeconds : 6.0));
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+                        g_revealEpoch.fetch_add(1, std::memory_order_relaxed);
+                        PostToOverlays(WM_APP_NEW_EVENT);
                     }
                 } else {
                     bool isCurrentlyHidden = g_manuallyHidden.load() || g_autoHiddenParked.load();
@@ -40332,14 +41766,15 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         g_hotkeyUnhideUntil.store(NowSeconds() + (settings.autoHideIdleSeconds > 0 ? settings.autoHideIdleSeconds : 6.0));
                         g_layoutDirty = true;
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+                        g_revealEpoch.fetch_add(1, std::memory_order_relaxed);
+                        PostToOverlays(WM_APP_NEW_EVENT);
                     } else {
                         // User wants to manually hide
                         g_manuallyHidden = true;
                         g_hotkeyUnhideUntil.store(0.0);
                         g_fullscreenOverrideVisible = false;
                         g_layoutDirty = true;
-                        PostMessageW(hwnd, WM_APP_NEW_EVENT, 0, 0);
+                        PostToOverlays(WM_APP_NEW_EVENT);
                     }
                 }
             }
@@ -40364,7 +41799,134 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-DWORD WINAPI RenderThreadProc(void*) {
+thread_local bool t_audioSceneVisible = false;
+thread_local bool t_sysMonitorVisible = false;
+void SetOverlayAudioSceneVisible(bool visible) {
+    if (t_audioSceneVisible == visible) return;
+    t_audioSceneVisible = visible;
+    if (visible) g_audioSceneVisibleCount.fetch_add(1, std::memory_order_relaxed);
+    else g_audioSceneVisibleCount.fetch_sub(1, std::memory_order_relaxed);
+    if (visible && g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+}
+void SetOverlaySysMonitorVisible(bool visible) {
+    if (t_sysMonitorVisible == visible) return;
+    t_sysMonitorVisible = visible;
+    if (visible) g_sysMonitorVisibleCount.fetch_add(1, std::memory_order_relaxed);
+    else g_sysMonitorVisibleCount.fetch_sub(1, std::memory_order_relaxed);
+    if (g_sysMonitorWake) SetEvent(g_sysMonitorWake);
+}
+
+// Builds (or refreshes) this overlay thread's private Settings snapshot. It is
+// identical to the shared settings except that targetMonitor and sizeScale are
+// computed for the monitor this overlay belongs to, so mixed-DPI multi-monitor
+// setups render each island at the right physical size without one monitor
+// overwriting another monitor's global settings.
+bool RefreshOverlayThreadSettings() {
+    if (!t_overlay) return false;
+    const auto global = CurrentGlobalSettings();
+    const float dpi = GetMonitorDpiScale(t_overlay->monitor);
+    const float wantedScale = global->autoDpiScale ? global->baseSizeScale * dpi : global->baseSizeScale;
+    if (t_overlaySourceSettings.get() == global.get() && t_overlaySettings &&
+        std::fabs(t_overlaySettings->sizeScale - wantedScale) < 0.0005f &&
+        t_overlaySettings->targetMonitor == t_overlay->monitorIndex) {
+        return false;
+    }
+    t_overlaySourceSettings = global;
+    auto copy = std::make_shared<Settings>(*global);
+    copy->targetMonitor = t_overlay->monitorIndex;
+    copy->sizeScale = wantedScale;
+    t_overlaySettings = copy;
+    return true;
+}
+
+struct OverlayStartup {
+    HMONITOR monitor = nullptr;
+    int monitorIndex = 0;
+    std::wstring stableId;
+    bool primaryRole = false;
+    HANDLE stopEvent = nullptr;
+};
+
+// ── SRM: DeskTimer completion deadline for parked states ─────────────────────
+// While the island is parked (hidden), the render loop sleeps in
+// MsgWaitForMultipleObjects waiting for input. A running timer gives that wait
+// a finite deadline of the segment's end, so completion fires on time without
+// polling.
+static DWORD TimerParkWaitMs() {
+    double endsAt = 0.0;
+    bool running = false;
+    {
+        std::lock_guard lock(g_stateMutex);
+        running = g_state.timer.active && g_state.timer.running;
+        endsAt = g_state.timer.endsAt;
+    }
+    if (!running) return INFINITE;
+    const double remain = endsAt - NowSeconds();
+    if (remain <= 0.0) return 0;
+    if (remain > 24.0 * 3600.0) return 24u * 3600u * 1000u;
+    return static_cast<DWORD>(remain * 1000.0 + 20.0);
+}
+
+// Handles a timer segment ending while the island is parked: records the
+// completed segment, saves state, plays the completion sound and nudges like
+// the visible loop does. Returns true when a finished timer should surface the
+// completion card (plain timer or end of a Pomodoro run). A Pomodoro run that
+// rolls into its next segment returns false and stays parked.
+static bool TickTimerDeadlineWhileParked() {
+    bool completed = false;
+    bool completedBreak = false;
+    int completedSeconds = 0;
+    bool reveal = false;
+    {
+        std::lock_guard lock(g_stateMutex);
+        const double t = NowSeconds();
+        if (g_state.timer.active && g_state.timer.running && t >= g_state.timer.endsAt) {
+            completedBreak = g_state.timer.isBreak;
+            completedSeconds = g_state.timer.totalSeconds;
+            if (!(g_state.timer.autoCycle && NextPomodoroSegment(g_state.timer, t))) {
+                g_state.timer.active = false;
+                g_state.timer.running = false;
+                g_state.timer.justFinished = true;
+                g_state.timer.finishedExpiresAt = t + 6.0;
+                reveal = true;
+            }
+            completed = true;
+        }
+        if (g_state.timer.justFinished && t >= g_state.timer.finishedExpiresAt) {
+            g_state.timer.justFinished = false;
+        }
+    }
+    if (completed) {
+        DeskTimerRecordCompleted(completedBreak, completedSeconds);
+        DeskTimerSaveState();
+        if (CurrentSettings()->timerSound) MessageBeep(MB_ICONASTERISK);
+        TriggerNudge();
+    }
+    return reveal;
+}
+
+DWORD WINAPI RenderThreadProc(void* param) {
+    std::unique_ptr<OverlayStartup> startup(static_cast<OverlayStartup*>(param));
+    OverlayContext overlayCtx;
+    overlayCtx.monitor = startup ? startup->monitor : nullptr;
+    overlayCtx.monitorIndex = startup ? startup->monitorIndex : 0;
+    overlayCtx.stableId = startup ? startup->stableId : L"";
+    overlayCtx.primaryRole = startup ? startup->primaryRole : false;
+    overlayCtx.stopEvent = startup ? startup->stopEvent : nullptr;
+    t_overlay = &overlayCtx;
+    g_hwnd = nullptr;
+    g_autoHiddenParked = false;
+    g_clickExpanded = false;
+    t_overlaySettings.reset();
+    t_overlaySourceSettings.reset();
+    RefreshOverlayThreadSettings();
+    const bool primaryRole = overlayCtx.primaryRole;
+    HANDLE localStop = overlayCtx.stopEvent;
+    HANDLE stopHandles[2] = {g_stopEvent, localStop};
+    const DWORD stopHandleCount = localStop ? 2 : 1;
+    auto stopRequested = [&]() {
+        return WaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, 0) != WAIT_TIMEOUT;
+    };
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     WNDCLASSEXW wc = {};
@@ -40392,6 +41954,8 @@ DWORD WINAPI RenderThreadProc(void*) {
     }
 
     g_hwnd = hwnd;
+    RegisterOverlayWindow(hwnd, primaryRole);
+    RefreshOverlayThreadSettings();
     if (g_shellHookMessage == 0) g_shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
     if (g_taskbarCreatedMessage == 0) g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     using ChangeWindowMessageFilterEx_t = BOOL(WINAPI*)(HWND, UINT, DWORD, PVOID);
@@ -40409,6 +41973,12 @@ DWORD WINAPI RenderThreadProc(void*) {
             if (g_taskbarCreatedMessage) pChangeWindowMessageFilter(g_taskbarCreatedMessage, 1 /*MSGFLT_ADD*/);
         }
     }
+    if (primaryRole) {
+        AddClipboardFormatListener(hwnd);
+        RegisterShellHookWindow(hwnd);
+        g_toastShowHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
+            nullptr, ToastWindowShown, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
     EnableBlurBehind(hwnd);
     ApplyBackdropMaterial(hwnd);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -40419,31 +41989,26 @@ DWORD WINAPI RenderThreadProc(void*) {
     const int character = Wh_GetIntValue(L"ClockCharacter", 0);
     g_clockCharacter.store(ClockCharacterIndex(character));
     g_pinnedExpanded.store(Wh_GetIntValue(L"PinnedExpanded", 0) != 0);
-    ApplyHideShowHotkey();
+    if (primaryRole) ApplyHideShowHotkey();
 
     g_manuallyHidden = false;  // A previous session may have had no working unhide hotkey.
 
     auto renderer = std::make_unique<Renderer>();
     if (!renderer->Initialize(hwnd)) {
+        UnregisterOverlayWindow(hwnd);
         DestroyWindow(hwnd);
         g_hwnd = nullptr;
+        t_overlaySettings.reset();
+        t_overlaySourceSettings.reset();
+        t_overlay = nullptr;
         if (SUCCEEDED(hrCo)) {
             CoUninitialize();
         }
         return 0;
     }
 
-    // Restore the File Tray from disk. Done here because the shell icons need the
-    // COM apartment this thread already initialised.
-    LoadFileTray();
-    g_clipHistoryReady.store(true, std::memory_order_relaxed);
-    ClipHistoryLoad();
-    g_historyWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    g_privacyWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    std::thread dashboardWorker;
-    if (g_historyWake && g_privacyWake) {
-        dashboardWorker = std::thread(DashboardWorker, hwnd);
-    }
+    // Shared app-wide startup (File Tray restore, Clipboard history, dashboard
+    // worker) is done once by the overlay manager, not per monitor.
 
     // A 1ms timer resolution costs power, so it is requested only while the island
     // is actually animating. It used to be requested once here and released at
@@ -40486,8 +42051,13 @@ DWORD WINAPI RenderThreadProc(void*) {
     SpringValue nudgeSpring;
     SpringValue volumeBarSpring;
     const auto initial = CurrentSettings();
-    g_selectedSceneKind.store(static_cast<int>(TabKind::Watch), std::memory_order_relaxed);
-    g_userSceneKind.store(static_cast<int>(TabKind::Watch), std::memory_order_relaxed);
+    // Preserve the current scene when the overlay manager recreates overlays
+    // for a monitor-mode/topology change: reset to Watch only on the first
+    // overlay of this process, never on a live switch.
+    if (!g_overlaySceneInitialized.exchange(true, std::memory_order_relaxed)) {
+        g_selectedSceneKind.store(static_cast<int>(TabKind::Watch), std::memory_order_relaxed);
+        g_userSceneKind.store(static_cast<int>(TabKind::Watch), std::memory_order_relaxed);
+    }
     widthSpring.Reset((initial->autoHideIdleSeconds == -1 ? 0.0f : 120.0f) * initial->sizeScale);
     heightSpring.Reset((initial->autoHideIdleSeconds == -1 ? 0.0f : 36.0f) * initial->sizeScale);
     nudgeSpring.Reset(0.0f);
@@ -40496,15 +42066,15 @@ DWORD WINAPI RenderThreadProc(void*) {
     auto previousFrame = std::chrono::steady_clock::now();
     auto nextFrameTarget = previousFrame;
     double nextBatteryPoll = 0.0;
-    double nextSystemPoll = 0.0;
     double nextBrightnessPoll = 0.0;
     double nextPrivacyPoll = 0.0;
     bool wasManuallyHidden = false;
     bool wasAutoHiddenParked = false;
     bool parkedForFullscreen = false;
 
-    static double lastInteractionTime = NowSeconds();
-    while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
+    thread_local double lastInteractionTime = NowSeconds();
+    uint64_t seenRevealEpoch = g_revealEpoch.load(std::memory_order_relaxed);
+    while (!stopRequested()) {
         MSG message = {};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_APP_NEW_EVENT) {
@@ -40517,10 +42087,21 @@ DWORD WINAPI RenderThreadProc(void*) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        if (RefreshOverlayThreadSettings()) g_layoutDirty = true;
+        {
+            const uint64_t revealNow = g_revealEpoch.load(std::memory_order_relaxed);
+            if (revealNow != seenRevealEpoch) {
+                seenRevealEpoch = revealNow;
+                g_autoHiddenParked = false;
+                g_anyAutoHiddenParked.store(false);
+            }
+        }
         const auto frameSettings = CurrentSettings();
 
-        BindVolumeEndpoint();
-        BindMicEndpoint();
+        if (primaryRole) {
+            BindVolumeEndpoint();
+            BindMicEndpoint();
+        }
 
         bool justUnhidden = false;
 
@@ -40545,12 +42126,22 @@ DWORD WINAPI RenderThreadProc(void*) {
                 wasManuallyHidden = true;
             }
             previousFrame = std::chrono::steady_clock::now();
-            // Fully parked: no polling, no timer wakeups — only the stop
-            // event or a posted/queued message (hotkey, settings change,
-            // clipboard update, etc.) wakes this thread while hidden. Nothing
-            // is being paced, so give the system timer resolution back.
+            // Fully parked: no polling, no periodic timer wakeups — only the
+            // stop event, a posted/queued message (hotkey, settings change,
+            // clipboard update, etc.) or the DeskTimer completion deadline
+            // wakes this thread while hidden. Nothing is being paced, so give
+            // the system timer resolution back.
             setHighResTimer(false);
-            MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, INFINITE, QS_ALLINPUT);
+            {
+                const DWORD timerWait = TimerParkWaitMs();
+                if (timerWait == INFINITE) {
+                    MsgWaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, INFINITE, QS_ALLINPUT);
+                } else if (MsgWaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, timerWait, QS_ALLINPUT) == WAIT_TIMEOUT) {
+                    // Segment ended while manually hidden: record it and play
+                    // the sound, but keep the island hidden (the user hid it).
+                    if (TickTimerDeadlineWhileParked()) g_layoutDirty = true;
+                }
+            }
             nextFrameTarget = std::chrono::steady_clock::now();
             continue;
         }
@@ -40564,7 +42155,13 @@ DWORD WINAPI RenderThreadProc(void*) {
                 // Auto-parked, so nothing is animating; same reasoning as above.
                 setHighResTimer(false);
                 if (parkedForFullscreen) {
-                    MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, 1500, QS_ALLINPUT);
+                    const DWORD timerWait = TimerParkWaitMs();
+                    const DWORD wait = timerWait < 1500 ? timerWait : 1500;
+                    if (MsgWaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, wait, QS_ALLINPUT) == WAIT_TIMEOUT) {
+                        // The completion deadline fires even while parked over
+                        // a fullscreen app so the segment is never lost.
+                        if (TickTimerDeadlineWhileParked()) g_layoutDirty = true;
+                    }
                     const bool stillFullscreen = ShouldSuppressForForeground(hwnd);
                     g_isFullscreen.store(stillFullscreen, std::memory_order_relaxed);
                     if (!stillFullscreen) {
@@ -40578,13 +42175,26 @@ DWORD WINAPI RenderThreadProc(void*) {
                 } else {
                 // Some foreground apps consume mouse hook events. Only poll while
                 // parked for idle with hover wake enabled, never over fullscreen apps.
+                // The wait is capped by the DeskTimer completion deadline so a
+                // running timer fires on time without periodic polling.
                 const bool wakeOnHover = frameSettings->unhideOnHover;
-                if (MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, wakeOnHover ? 150 : INFINITE,
-                                              QS_ALLINPUT) == WAIT_TIMEOUT && wakeOnHover) {
-                    POINT pt{};
-                    RECT dock = GetIslandDockRect();
-                    if (GetCursorPos(&pt) && PtInRect(&dock, pt) && !ShouldSuppressForForeground(hwnd)) {
-                        g_autoHiddenParked = false;
+                DWORD wait = wakeOnHover ? 150 : INFINITE;
+                const DWORD timerWait = TimerParkWaitMs();
+                if (timerWait < wait) wait = timerWait;
+                if (MsgWaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, wait, QS_ALLINPUT) == WAIT_TIMEOUT) {
+                    if (timerWait != INFINITE && TimerParkWaitMs() == 0) {
+                        // Deadline reached: record completion and surface the
+                        // completion card (plain timer or end of a run).
+                        if (TickTimerDeadlineWhileParked()) {
+                            g_autoHiddenParked = false;
+                            g_layoutDirty = true;
+                        }
+                    } else if (wakeOnHover && g_autoHiddenParked.load()) {
+                        POINT pt{};
+                        RECT dock = GetIslandDockRect();
+                        if (GetCursorPos(&pt) && PtInRect(&dock, pt) && !ShouldSuppressForForeground(hwnd)) {
+                            g_autoHiddenParked = false;
+                        }
                     }
                 }
                 }
@@ -40615,6 +42225,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             // frame's normal logic decide whether to actually stay visible
             // or immediately re-collapse and re-park.
             wasAutoHiddenParked = false;
+            g_anyAutoHiddenParked.store(false, std::memory_order_relaxed);
             justUnhidden = true;
             if (!g_mediaPlanContext.load(std::memory_order_relaxed)) SelectSceneKind(DesiredUserSceneKind(), false);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -40628,7 +42239,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             auto replacement = std::make_unique<Renderer>();
             if (!replacement->Initialize(hwnd)) {
                 replacement->Shutdown();
-                WaitForSingleObject(g_stopEvent, 250);
+                WaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, 250);
                 continue;
             }
             renderer->Shutdown();
@@ -40654,7 +42265,14 @@ DWORD WINAPI RenderThreadProc(void*) {
             UpdateBatterySnapshot();
             nextBatteryPoll = now + 15.0;
         }
-        if (!pollBusy && now >= nextPrivacyPoll) {
+        // SRM: the privacy indicator scan only runs while the dots are switched
+        // on; turning them on probes immediately instead of waiting for the tick.
+        {
+            thread_local bool s_prevPrivacyDots = false;
+            if (frameSettings->privacyDots && !s_prevPrivacyDots) nextPrivacyPoll = 0.0;
+            s_prevPrivacyDots = frameSettings->privacyDots;
+        }
+        if (!pollBusy && frameSettings->privacyDots && now >= nextPrivacyPoll) {
             if (g_privacyWake) SetEvent(g_privacyWake);
             nextPrivacyPoll = now + 2.0;  // poll every 2 s
         }
@@ -40730,15 +42348,28 @@ DWORD WINAPI RenderThreadProc(void*) {
                                        !MediaExpandBlocked(snapshot.media);
         g_mediaPlanContext.store(mediaAvailableNow, std::memory_order_relaxed);
         {
-            static bool s_prevMediaAvailable = false;
+            thread_local bool s_prevMediaAvailable = false;
             if (mediaAvailableNow && !s_prevMediaAvailable) {
-                // A media session appeared: bring Media Control to the front.
+                // A media session appeared: Media Control is inserted after
+                // Watch (or first when Watch is disabled) and becomes the
+                // selected scene; Watch remains the first scene in the plan.
                 g_transientSceneUntil.store(0.0, std::memory_order_relaxed);
                 SelectSceneKind(TabKind::Primary, false);
                 g_clickExpanded = false;
             } else if (!mediaAvailableNow && s_prevMediaAvailable) {
                 // The media session ended: Watch is the default idle scene.
-                SelectSceneKind(TabKind::Watch, true);
+                // When Watch is disabled, fall back to the user's saved scene
+                // or the first enabled scene instead of a hidden Watch.
+                if (frameSettings->watchTab) {
+                    SelectSceneKind(TabKind::Watch, true);
+                } else {
+                    const TabPlan idlePlan = BuildTabPlan(*frameSettings, false);
+                    TabKind fallback = DesiredUserSceneKind();
+                    if (idlePlan.IndexOf(fallback) < 0) {
+                        fallback = idlePlan.tabs.empty() ? TabKind::Watch : idlePlan.tabs.front();
+                    }
+                    SelectSceneKind(fallback, IsUserSceneKind(fallback));
+                }
             }
             s_prevMediaAvailable = mediaAvailableNow;
         }
@@ -40781,6 +42412,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             hoverStage.origin.x + static_cast<int>(std::lround(hoverStage.pillLeft + widthSpring.value)),
             hoverStage.origin.y + static_cast<int>(std::lround(hoverTop + heightSpring.value))
         };
+        UpdateOverlayHitRect(hwnd, pillRect);
 
         bool hover = false;
         if (widthSpring.value > 1.0f && heightSpring.value > 1.0f) {
@@ -40817,7 +42449,12 @@ DWORD WINAPI RenderThreadProc(void*) {
             hover = true;
         }
 
-        bool needsRender = false;
+        // Battery alerts: hovering the island acknowledges Warning/Low (they
+        // close after the pointer leaves); Critical ignores hover and stays
+        // until charging is confirmed for that device.
+        const bool batteryAlertHoverChanged = BtBatteryAlertsOnHover(hover);
+
+        bool needsRender = batteryAlertHoverChanged;
 
         if (!hover && g_clickExpanded.load()) {
             g_clickExpanded = false;
@@ -40876,7 +42513,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             const int tk = g_transientSceneKind.load(std::memory_order_relaxed);
             if (tk >= 0 && CurrentTabPlan(*frameSettings).IndexOf(static_cast<TabKind>(tk)) >= 0) transientSceneOn = true;
         }
-        static bool s_transientWasActive = false;
+        thread_local bool s_transientWasActive = false;
         const bool transientActive = transientExpanded || transientSceneOn;
         if (transientActive || s_transientWasActive) needsRender = true;
         if (s_transientWasActive && !transientActive) g_layoutDirty = true;
@@ -40907,8 +42544,8 @@ DWORD WINAPI RenderThreadProc(void*) {
             NotifyKeyboardThreadSettingChanged();
         }
 
-        static bool isFullscreen = false;
-        static double lastFullscreenCheck = -1.0;  // -1.0 guarantees the very first iteration checks
+        thread_local bool isFullscreen = false;
+        thread_local double lastFullscreenCheck = -1.0;  // -1.0 guarantees the very first iteration checks
         if (now - lastFullscreenCheck > 0.5) {
             const bool newFullscreen = ShouldSuppressForForeground(hwnd);
             if (isFullscreen && !newFullscreen) {
@@ -40932,7 +42569,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         // Reclaim the top of the z-order if another always-on-top window has
         // been raised over the island. Cheap and rate-limited, and skipped
         // while the island is hidden or suppressed so it cannot un-hide itself.
-        static double lastTopmostCheck = 0.0;
+        thread_local double lastTopmostCheck = 0.0;
         if (!isFullscreen && !g_manuallyHidden.load() && !g_autoHiddenParked.load() &&
             now - lastTopmostCheck > 1.0) {
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -40954,20 +42591,47 @@ DWORD WINAPI RenderThreadProc(void*) {
         const bool hwMonitorVisible = (primary.kind == IslandKind::Idle || primary.kind == IslandKind::Media) &&
             !isFullscreen && (pinned || isHoverExpanded) && onHardwareMonitorTab;
 
+        // SRM: the AudioScene worker sleeps between notifications. Ask it for a
+        // fresh snapshot the moment the Volume dashboard becomes visible (and
+        // keep a slow fallback tick alive only while it stays on screen).
+        {
+            const bool volumeSceneVisible = !isHidden && !isFullscreen && !stripActive &&
+                (primary.kind == IslandKind::Idle || primary.kind == IslandKind::Media) &&
+                (pinned || isHoverExpanded || transientExpanded) &&
+                metricTabIdx == VolumeTabIndex(*frameSettings);
+            SetOverlayAudioSceneVisible(volumeSceneVisible);
+        }
+
         if (frameSettings->brightness && !pollBusy && now >= nextBrightnessPoll) {
             UpdateBrightnessSnapshot();
             nextBrightnessPoll = now + 0.25;
         }
 
-        if (!pollBusy && !stripActive && now >= nextSystemPoll) {
-            UpdateSystemSnapshot(hwMonitorVisible, hwMonitorVisible);
-            if (!g_endpointVolume) {
-                g_volumeEndpointStale = true;  // no audio device yet, or binding failed
+        // SRM: hand System Monitor demand to its sampling worker. The worker
+        // owns all metric polling off the UI thread and waits without a timeout
+        // whenever the scene is not on screen; returning to the scene wakes it
+        // for an immediate refresh instead of waiting a full interval.
+        {
+            thread_local int s_sysLegacy = -1;
+            const int legacy = frameSettings->hardwareRefreshMs;
+            if (hwMonitorVisible) {
+                g_sysMonitorLegacyRefreshMs.store(legacy, std::memory_order_relaxed);
+                if (legacy != s_sysLegacy) {
+                    s_sysLegacy = legacy;
+                    if (g_sysMonitorWake) SetEvent(g_sysMonitorWake);
+                }
             }
-            if (!g_micEndpointVolume) {
-                g_micEndpointStale = true;  // no microphone yet, or binding failed
+            SetOverlaySysMonitorVisible(hwMonitorVisible);
+        }
+        // Keep retrying endpoint binding at a low rate when no audio device
+        // exists yet (the event-driven rebind still handles later changes).
+        if (primaryRole) {
+            thread_local double s_nextEndpointRetry = 0.0;
+            if (!pollBusy && now >= s_nextEndpointRetry) {
+                if (!g_endpointVolume) g_volumeEndpointStale = true;
+                if (!g_micEndpointVolume) g_micEndpointStale = true;
+                s_nextEndpointRetry = now + 3.0;
             }
-            nextSystemPoll = now + std::clamp(frameSettings->hardwareRefreshMs, 250, 5000) / 1000.0;
         }
 
         // The measuring helpers read Settings::fontFamily (a std::wstring), so
@@ -41157,30 +42821,16 @@ DWORD WINAPI RenderThreadProc(void*) {
             needsRender = true;
         }
 
-        // Active Monitor Tracking & dynamic DPI scaling
+        // Active Monitor Tracking & dynamic DPI scaling (per overlay thread).
+        // Never mutate the shared g_settings from a monitor thread: each overlay
+        // computes its own Settings snapshot with the DPI of its own display.
         {
-            HMONITOR currentAnchor = nullptr;
-            GetAnchorWorkRect(&currentAnchor);
-            const float currentDpi = GetMonitorDpiScale(currentAnchor);
-            static HMONITOR s_lastAnchorMon = nullptr;
-            static float s_lastDpi = 0.0f;
-            if (currentAnchor != s_lastAnchorMon || currentDpi != s_lastDpi) {
-                s_lastAnchorMon = currentAnchor;
-                s_lastDpi = currentDpi;
-                std::lock_guard lock(g_settingsMutex);
-                if (g_settings.autoDpiScale) {
-                    g_settings.sizeScale = g_settings.baseSizeScale * currentDpi;
-                } else {
-                    g_settings.sizeScale = g_settings.baseSizeScale;
-                }
-                g_publishedSettings = std::make_shared<const Settings>(g_settings);
-                g_layoutDirty = true;
-            }
+            if (RefreshOverlayThreadSettings()) g_layoutDirty = true;
         }
 
         // Quick Lookup panel: caret blink, and keeps the published hit-test geometry fresh.
         if (g_lookupUi.open && primary.kind == IslandKind::Lookup) {
-            static double s_lastLookupPaint = 0.0;
+            thread_local double s_lastLookupPaint = 0.0;
             if (now - s_lastLookupPaint >= 0.2) {
                 s_lastLookupPaint = now;
                 needsRender = true;
@@ -41206,8 +42856,8 @@ DWORD WINAPI RenderThreadProc(void*) {
         }
 
         // Hover or pinned state changes visual elements slightly
-        static bool prevHover = false;
-        static bool prevPinned = false;
+        thread_local bool prevHover = false;
+        thread_local bool prevPinned = false;
         if (hover != prevHover || pinned != prevPinned) {
             needsRender = true;
             prevHover = hover;
@@ -41281,8 +42931,8 @@ DWORD WINAPI RenderThreadProc(void*) {
         // in it moves (rain, snow, storms, wind). Stops when hidden, in full screen, and on
         // battery saver.
         {
-            static double nextSkyFrame = 0.0;
-            static double nextPowerCheck = 0.0;
+            thread_local double nextSkyFrame = 0.0;
+            thread_local double nextPowerCheck = 0.0;
             if (now >= nextPowerCheck) {
                 nextPowerCheck = now + 10.0;
                 SYSTEM_POWER_STATUS ps = {};
@@ -41302,8 +42952,8 @@ DWORD WINAPI RenderThreadProc(void*) {
                 } else if (!expandedView && primary.kind == IslandKind::Idle && frameSettings->weatherAnimation == 2 &&
                            snapshot.weather.hasData && now - snapshot.weather.lastUpdated < 3600.0) {
                     // Whether the collapsed icon moves changes slowly: worked out at most once every 10 s.
-                    static double movesCheckedAt = -100.0;
-                    static bool moves = false;
+                    thread_local double movesCheckedAt = -100.0;
+                    thread_local bool moves = false;
                     if (now - movesCheckedAt > 10.0) {
                         movesCheckedAt = now;
                         moves = SkyCore::Moves(SkyInputFor(snapshot.weather, snapshot.airQuality).sky);
@@ -41321,9 +42971,9 @@ DWORD WINAPI RenderThreadProc(void*) {
         // the collapsed rings at 15 fps only while a glint orbits (progress unknown). Nothing when hidden, in full
         // screen, on battery saver, or with Windows' animations off.
         if (frameSettings->transfers && !isHidden && !isFullscreen) {
-            static uint64_t seenGeneration = 0;
-            static double nextTransferFrame = 0.0;
-            static bool hadItems = false;
+            thread_local uint64_t seenGeneration = 0;
+            thread_local double nextTransferFrame = 0.0;
+            thread_local bool hadItems = false;
             const bool expandedView = pinned || isHoverExpanded || transientExpanded;
             const bool tabOnScreen = expandedView && now - g_transfersTabSeenAt.load(std::memory_order_relaxed) < 0.5;
             if (snapshot.traffic.generation != seenGeneration) {
@@ -41352,8 +43002,8 @@ DWORD WINAPI RenderThreadProc(void*) {
         }
 
         // Static privacy dots repaint only on changes. Limit the muted pulse to 15 Hz.
-        static bool prevMic = false, prevCam = false, prevMute = false;
-        static double nextPulse = 0;
+        thread_local bool prevMic = false, prevCam = false, prevMute = false;
+        thread_local double nextPulse = 0;
         const bool mutedDot = MicMutedDotVisible(snapshot, *frameSettings);
         if (micIndicatorActive != prevMic || camIndicatorActive != prevCam || mutedDot != prevMute ||
             (mutedDot && micIndicatorActive && !camIndicatorActive && frameSettings->micMutedDotMode == 2 && now >= nextPulse)) {
@@ -41366,7 +43016,7 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         // Stop scheduling after the final neutral pose. A character selection
         // previews one reaction the next time its dashboard is visible.
-        static double previewStart = -10.0, nextClockFrame = 0.0;
+        thread_local double previewStart = -10.0, nextClockFrame = 0.0;
         const bool showReaction = !stripActive && !isHidden && !isFullscreen &&
             primary.kind == IslandKind::Idle &&
             (pinned || isHoverExpanded) && CurrentDashboardKind(*frameSettings) == TabKind::Watch &&
@@ -41392,7 +43042,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         g_clockReaction = reaction;
 
         // Idle dashboard clock changes once a minute
-        static SYSTEMTIME prevTime = {};
+        thread_local SYSTEMTIME prevTime = {};
         const bool clockOnScreen = !stripActive &&
             (primary.kind == IslandKind::Idle ||
              (primary.kind == IslandKind::Media && frameSettings->mediaPillClock));
@@ -41432,30 +43082,30 @@ DWORD WINAPI RenderThreadProc(void*) {
             GetLocalTime(&st);
             shownSecond = st.wSecond;
         }
-        static int s_prevShownSecond = -1;
+        thread_local int s_prevShownSecond = -1;
         if (shownSecond != s_prevShownSecond) {
             s_prevShownSecond = shownSecond;
             needsRender = true;
         }
 
         // Compare data snapshot to detect changes
-        static uint64_t prevArtGen = 0;
-        static uint64_t prevSrcIconGen = 0;
-        static uint64_t prevNotifIconGen = 0;
-        static uint64_t prevClipIconGen = 0;
-        static int prevCpu = -1;
-        static int prevRam = -1;
-        static int prevGpu = -2;
-        static int prevNetUp = -1;
-        static int prevNetDown = -1;
-        static uint64_t prevDiskSig = 0;
-        static int prevVol = -1;
-        static int prevBright = -1;
-        static bool prevMuted = false;
-        static int prevBat = -1;
-        static bool prevCharging = false;
-        static std::wstring prevMediaTitle;
-        static bool prevPlaying = false;
+        thread_local uint64_t prevArtGen = 0;
+        thread_local uint64_t prevSrcIconGen = 0;
+        thread_local uint64_t prevNotifIconGen = 0;
+        thread_local uint64_t prevClipIconGen = 0;
+        thread_local int prevCpu = -1;
+        thread_local int prevRam = -1;
+        thread_local int prevGpu = -2;
+        thread_local int prevNetUp = -1;
+        thread_local int prevNetDown = -1;
+        thread_local uint64_t prevDiskSig = 0;
+        thread_local int prevVol = -1;
+        thread_local int prevBright = -1;
+        thread_local bool prevMuted = false;
+        thread_local int prevBat = -1;
+        thread_local bool prevCharging = false;
+        thread_local std::wstring prevMediaTitle;
+        thread_local bool prevPlaying = false;
 
         // CPU / RAM / disk are compared only while a surface that draws them is on
         // screen. UpdateSystemSnapshot refreshes them every second and CPU load
@@ -41515,7 +43165,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         }
 
         // Track whether Ctrl+hover click-through state changed so we re-render
-        static bool prevCtrlHoverCT = false;
+        thread_local bool prevCtrlHoverCT = false;
         if (ctrlHoverCT != prevCtrlHoverCT) {
             needsRender = true;
             prevCtrlHoverCT = ctrlHoverCT;
@@ -41558,6 +43208,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             parkedForFullscreen = fullscreenSuppressed;
             wasAutoHiddenParked = true;
             g_autoHiddenParked = true;
+            g_anyAutoHiddenParked.store(true, std::memory_order_relaxed);
             RouteDashboardWheel(false);
             ShowWindow(hwnd, SW_HIDE);
             DwmBackdrop::HideAll();
@@ -41569,8 +43220,8 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         int targetFps = frameSettings->targetFps;
         if (targetFps <= 0) {
-            static int s_cachedRate = 60;
-            static double s_rateCheckedAt = -1e9;
+            thread_local int s_cachedRate = 60;
+            thread_local double s_rateCheckedAt = -1e9;
             if (now - s_rateCheckedAt > 2.0) {
                 s_cachedRate = GetMonitorRefreshRate(hwnd);
                 s_rateCheckedAt = now;
@@ -41624,9 +43275,15 @@ DWORD WINAPI RenderThreadProc(void*) {
         setHighResTimer(lastAnimatingAt >= 0.0 && now - lastAnimatingAt < kHighResTimerHoldSec);
 
         if (!needsRender) {
-            // Nothing changed on screen, so poll at ~60Hz rather than the target
-            // frame rate. A settled strip only needs to notice the cursor, so ~20Hz.
-            WaitForSingleObject(g_stopEvent, (stripActive && !springsAnimating) ? 50 : 16);
+            // Nothing changed on screen: wait for input, the stop event or a
+            // hover-poll slice. MsgWaitForMultipleObjects wakes immediately on a
+            // posted/queued window message (mouse, keyboard, alerts) instead of
+            // sleeping out the slice, so the slice only governs discovering the
+            // cursor entering the pill from elsewhere. While the pointer is over
+            // the island keep 60 Hz; otherwise 20 Hz is plenty and cuts idle
+            // wakeups and state copies by more than half.
+            const DWORD slice = (hover || springsAnimating) ? 16 : 50;
+            MsgWaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, slice, QS_ALLINPUT);
             nextFrameTarget = std::chrono::steady_clock::now();
         } else if (springsAnimating && frameSettings->targetFps <= 0 && SUCCEEDED(DwmFlush())) {
             // Auto FPS while the island is resizing: block until DWM's next
@@ -41643,13 +43300,13 @@ DWORD WINAPI RenderThreadProc(void*) {
                 double remainingMs = std::chrono::duration<double, std::milli>(nextFrameTarget - nowTime).count();
                 if (remainingMs >= 1.5) {
                     // Sleep for the bulk of the remaining time using OS event wait (zero CPU usage)
-                    WaitForSingleObject(g_stopEvent, static_cast<DWORD>(remainingMs - 0.5));
+                    WaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, static_cast<DWORD>(remainingMs - 0.5));
                 }
                 // Spinning only pays off for fast spring motion on high refresh rates.
                 // For 60Hz content a frame landing under 1ms late is invisible, so sleep only.
                 if (springsAnimating && targetFrameMs < 10.0) {
                     while (std::chrono::steady_clock::now() < nextFrameTarget &&
-                           WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
+                           WaitForMultipleObjects(stopHandleCount, stopHandles, FALSE, 0) == WAIT_TIMEOUT) {
                         std::this_thread::yield();
                     }
                 }
@@ -41663,17 +43320,27 @@ DWORD WINAPI RenderThreadProc(void*) {
     // Balances whichever state the loop exited in; a no-op if already released.
     setHighResTimer(false);
 
-    if (dashboardWorker.joinable()) dashboardWorker.join();
-    if (g_historyWake) CloseHandle(g_historyWake);
-    if (g_privacyWake) CloseHandle(g_privacyWake);
-    g_historyWake = g_privacyWake = nullptr;
-    UnbindMicEndpoint();
-    UnbindVolumeEndpoint();
+    if (g_volumeSceneDragging.load(std::memory_order_relaxed)) {
+        FinishVolumeSliderDrag(true);
+    }
+    if (g_scrubbing.exchange(false, std::memory_order_relaxed)) {
+        g_mediaUserScrubActive.store(false, std::memory_order_relaxed);
+    }
+    SetOverlayAudioSceneVisible(false);
+    SetOverlaySysMonitorVisible(false);
+    if (primaryRole) {
+        UnbindMicEndpoint();
+        UnbindVolumeEndpoint();
+    }
+    RemoveOverlayHitRect(hwnd);
+    UnregisterOverlayWindow(hwnd);
     DwmBackdrop::DestroyAll();
     renderer->Shutdown();
     DestroyWindow(hwnd);
     g_hwnd = nullptr;
-    UnregisterClassW(kWindowClass, wc.hInstance);
+    t_overlaySettings.reset();
+    t_overlaySourceSettings.reset();
+    t_overlay = nullptr;
 
     if (SUCCEEDED(hrCo)) {
         CoUninitialize();
@@ -42296,24 +43963,178 @@ DWORD WINAPI TrafficThreadProc(void*) {
     return 0;
 }
 
+// ── Overlay manager (single process, one overlay per selected monitor) ───────
+// The manager is the only code that creates/destroys overlay render threads.
+// On startup, display topology changes and settings mode/monitor changes it
+// queries the monitor list once, decides the desired set and reconciles the
+// overlay instances. Each overlay is a normal in-process render thread with its
+// own window, D2D renderer and thread-local UI state; shared services (weather,
+// media, Bluetooth, updater, settings, tray) exist only once for the process.
+struct OverlayInstance {
+    std::wstring stableId;
+    HMONITOR monitor = nullptr;
+    int monitorIndex = 0;
+    bool primaryRole = false;
+    HANDLE thread = nullptr;
+    HANDLE stopEvent = nullptr;
+    DWORD threadId = 0;
+};
+std::vector<OverlayInstance> g_overlayInstances;  // manager thread only
+std::wstring g_activeOverlaySignature;             // manager thread only
+std::thread g_dashboardWorkerThread;
+
+void StopAllOverlayInstances() {
+    for (OverlayInstance& inst : g_overlayInstances) {
+        if (inst.stopEvent) SetEvent(inst.stopEvent);
+    }
+    for (OverlayInstance& inst : g_overlayInstances) {
+        if (inst.thread) {
+            WaitForSingleObject(inst.thread, 5000);
+            CloseHandle(inst.thread);
+            inst.thread = nullptr;
+        }
+        if (inst.stopEvent) {
+            CloseHandle(inst.stopEvent);
+            inst.stopEvent = nullptr;
+        }
+    }
+    g_overlayInstances.clear();
+}
+
+void StartOverlayInstance(const CachedMonitor& monitor, int monitorIndex, bool primaryRole) {
+    auto* startup = new OverlayStartup();
+    startup->monitor = monitor.handle;
+    startup->monitorIndex = monitorIndex;
+    startup->stableId = monitor.stableId;
+    startup->primaryRole = primaryRole;
+    startup->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!startup->stopEvent) {
+        delete startup;
+        return;
+    }
+    DWORD tid = 0;
+    HANDLE thread = CreateThread(nullptr, 0, RenderThreadProc, startup, 0, &tid);
+    if (!thread) {
+        CloseHandle(startup->stopEvent);
+        delete startup;
+        return;
+    }
+    OverlayInstance inst;
+    inst.stableId = monitor.stableId;
+    inst.monitor = monitor.handle;
+    inst.monitorIndex = monitorIndex;
+    inst.primaryRole = primaryRole;
+    inst.thread = thread;
+    inst.stopEvent = startup->stopEvent;
+    inst.threadId = tid;
+    g_overlayInstances.push_back(inst);
+    if (primaryRole) {
+        // Let the primary overlay register its window before starting the rest,
+        // so the app-wide role is deterministic from the first frame.
+        for (int i = 0; i < 500 && !PrimaryOverlayHwnd(); ++i) Sleep(10);
+    }
+}
+
+void SyncOverlaysOnce() {
+    const std::vector<CachedMonitor> monitors = QueryMonitorsNow();
+    const std::vector<CachedMonitor> previous = GetCachedMonitors();
+    const bool monitorsChanged = !MonitorTopologyEqual(previous, monitors);
+    SetCachedMonitors(monitors);
+    if (monitorsChanged) SettingsUI::NotifyMonitorsChanged();
+
+    const Settings settings = GetSettingsCopy();
+    // Pure policy shared with the unit tests: stable-id lookup, safe fallback
+    // to the primary available monitor, and restoration after reconnection
+    // (the saved id is never rewritten on fallback).
+    std::vector<DeskPulse::MonitorLayout::Monitor> layoutMonitors;
+    layoutMonitors.reserve(monitors.size());
+    for (const CachedMonitor& m : monitors) layoutMonitors.push_back({m.stableId, m.primary});
+    const DeskPulse::MonitorLayout::Selection selection =
+        DeskPulse::MonitorLayout::Select(layoutMonitors, settings.monitorSingle, settings.monitorId);
+    std::vector<CachedMonitor> desired;
+    std::vector<bool> desiredPrimary;
+    desired.reserve(selection.indices.size());
+    desiredPrimary.reserve(selection.indices.size());
+    for (size_t index : selection.indices) {
+        if (index >= monitors.size()) continue;
+        desired.push_back(monitors[index]);
+        desiredPrimary.push_back(index == selection.roleIndex);
+    }
+
+    std::wstring signature;
+    for (size_t i = 0; i < desired.size(); ++i) {
+        const CachedMonitor& m = desired[i];
+        wchar_t buf[512] = {};
+        swprintf_s(buf, L"%s|%d|%ld,%ld,%ld,%ld|%ld,%ld,%ld,%ld|",
+                   m.stableId.c_str(), desiredPrimary[i] ? 1 : 0,
+                   m.bounds.left, m.bounds.top, m.bounds.right, m.bounds.bottom,
+                   m.work.left, m.work.top, m.work.right, m.work.bottom);
+        signature += buf;
+    }
+    if (signature == g_activeOverlaySignature && g_overlayInstances.size() == desired.size()) {
+        return;
+    }
+
+    StopAllOverlayInstances();
+    g_activeOverlaySignature = signature;
+    // Role-owner overlay first, then the remaining monitors.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < desired.size(); ++i) {
+            const bool primaryRole = desiredPrimary[i];
+            if ((pass == 0) != primaryRole) continue;
+            StartOverlayInstance(desired[i], static_cast<int>(i) + 1, primaryRole);
+        }
+    }
+    if (HWND primary = PrimaryOverlayHwnd()) {
+        PostMessageW(primary, WM_APP_APPLY_HOTKEY, 0, 0);
+    }
+}
+
+DWORD WINAPI OverlayManagerThreadProc(void*) {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // One-time shared startup for the whole process (not per monitor).
+    LoadFileTray();
+    g_clipHistoryReady.store(true, std::memory_order_relaxed);
+    ClipHistoryLoad();
+    g_historyWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_privacyWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (g_historyWake && g_privacyWake) {
+        g_dashboardWorkerThread = std::thread(DashboardWorker, static_cast<HWND>(nullptr));
+    }
+    SyncOverlaysOnce();
+    for (;;) {
+        HANDLE waits[2] = {g_stopEvent, g_overlayManagerEvent};
+        const DWORD count = g_overlayManagerEvent ? 2 : 1;
+        const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, 5000);
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
+        SyncOverlaysOnce();
+    }
+    StopAllOverlayInstances();
+    if (g_dashboardWorkerThread.joinable()) g_dashboardWorkerThread.join();
+    if (g_historyWake) { CloseHandle(g_historyWake); g_historyWake = nullptr; }
+    if (g_privacyWake) { CloseHandle(g_privacyWake); g_privacyWake = nullptr; }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return 0;
+}
+
 bool StartThreads() {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_settingsChangedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_mediaRefreshEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_trayCopyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_stopEvent || !g_settingsChangedEvent || !g_trayCopyEvent) {
+    g_audioRefreshEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_sysMonitorWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_overlayManagerEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_stopEvent || !g_settingsChangedEvent || !g_trayCopyEvent || !g_audioRefreshEvent ||
+        !g_sysMonitorWake || !g_overlayManagerEvent) {
         return false;
     }
 
     g_running = true;
-    g_renderThread = CreateThread(nullptr, 0, RenderThreadProc, nullptr, 0, nullptr);
-    if (!g_renderThread) {
-        return false;
-    }
-
     g_mediaThread = CreateThread(nullptr, 0, MediaThreadProc, nullptr, 0, nullptr);
     g_audioThread = CreateThread(nullptr, 0, AudioThreadProc, nullptr, 0, nullptr);
     g_audioSceneThread = CreateThread(nullptr, 0, AudioSceneThreadProc, nullptr, 0, nullptr);
+    g_sysMonitorThread = CreateThread(nullptr, 0, SystemMonitorThreadProc, nullptr, 0, nullptr);
     g_weatherThread = CreateThread(nullptr, 0, WeatherThreadProc, nullptr, 0, nullptr);
     g_lyricsThread = CreateThread(nullptr, 0, LyricsThreadProc, nullptr, 0, nullptr);
     g_trafficThread = CreateThread(nullptr, 0, TrafficThreadProc, nullptr, 0, nullptr);
@@ -42323,6 +44144,11 @@ bool StartThreads() {
     g_bluetoothThread = CreateThread(nullptr, 0, BluetoothThreadProc, nullptr, 0, nullptr);
     g_trayCopyThread = CreateThread(nullptr, 0, TrayCopyThreadProc, nullptr, 0, nullptr);
     SubscribeDndNotification();
+
+    // The single overlay manager owns all per-monitor overlay threads. It is
+    // started last so every shared worker event already exists.
+    g_overlayManagerThread = CreateThread(nullptr, 0, OverlayManagerThreadProc, nullptr, 0, nullptr);
+    if (!g_overlayManagerThread) return false;
 
     return true;
 }
@@ -42341,7 +44167,7 @@ void StopThreads() {
     g_running = false;
     WaitClipCopyThread();    // a received image being prepared for the clipboard
 
-    HANDLE handles[] = {g_renderThread, g_mediaThread, g_audioThread, g_audioSceneThread, g_weatherThread, g_lyricsThread, g_trafficThread, g_notificationThread, g_keyboardThread, g_mouseThread, g_bluetoothThread, g_trayCopyThread};
+    HANDLE handles[] = {g_mediaThread, g_audioThread, g_audioSceneThread, g_sysMonitorThread, g_weatherThread, g_lyricsThread, g_trafficThread, g_notificationThread, g_keyboardThread, g_mouseThread, g_bluetoothThread, g_trayCopyThread, g_overlayManagerThread};
     for (HANDLE handle : handles) {
         if (handle) {
             // A hung clipboard owner, menu or drag can block the UI thread.
@@ -42356,9 +44182,11 @@ void StopThreads() {
     }
 
     g_renderThread = nullptr;
+    g_overlayManagerThread = nullptr;
     g_mediaThread = nullptr;
     g_audioThread = nullptr;
     g_audioSceneThread = nullptr;
+    g_sysMonitorThread = nullptr;
     g_weatherThread = nullptr;
     g_lyricsThread = nullptr;
     g_trafficThread = nullptr;
@@ -42385,6 +44213,18 @@ void StopThreads() {
         CloseHandle(g_mediaRefreshEvent);
         g_mediaRefreshEvent = nullptr;
     }
+    if (g_sysMonitorWake) {
+        CloseHandle(g_sysMonitorWake);
+        g_sysMonitorWake = nullptr;
+    }
+    if (g_audioRefreshEvent) {
+        CloseHandle(g_audioRefreshEvent);
+        g_audioRefreshEvent = nullptr;
+    }
+    if (g_overlayManagerEvent) {
+        CloseHandle(g_overlayManagerEvent);
+        g_overlayManagerEvent = nullptr;
+    }
 }
 
 
@@ -42392,6 +44232,7 @@ void StopThreads() {
 }  // namespace
 
 BOOL WhTool_ModInit() {
+    g_mainThreadId = GetCurrentThreadId();
     LoadSettings();
     DeskTimerLoadState();
     DeskTimerInstallHooks();
@@ -42411,9 +44252,6 @@ void WhTool_ModSettingsChanged() {
 }
 
 void WhTool_ModUninit() {
-    if (g_hwnd) {
-        PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
-    }
     StopThreads();
     Wh_Log(L"DeskPulse unloaded.");
 }
@@ -42577,7 +44415,20 @@ static void RunV1ConfigMigration(bool firstRun) {
            firstRun ? 1 : 0, legacyCombined ? 1 : 0, TabOrderToString(order).c_str());
 }
 
-static HWND FindOverlay() { return FindWindowW(kOverlayClass, nullptr); }
+static HWND FindOverlay() { return PrimaryOverlayHwnd(); }
+
+// Asks every DeskPulse window (all monitor processes) to shut down cleanly so
+// the updater helper can replace the EXE. No persistent helper service exists.
+static void BroadcastExitForUpdate() {
+    EnumWindows([](HWND h, LPARAM) -> BOOL {
+        wchar_t cls[64] = {};
+        if (!GetClassNameW(h, cls, 64)) return TRUE;
+        if (wcscmp(cls, L"DeskPulse.Overlay") == 0 || wcscmp(cls, L"DeskPulse.TrayWindow") == 0) {
+            PostMessageW(h, WM_APP_EXIT_FOR_UPDATE, 0, 0);
+        }
+        return TRUE;
+    }, 0);
+}
 
 static bool OverlayVisible() {
     HWND h = FindOverlay();
@@ -42594,11 +44445,11 @@ static void ToggleShowHide() {
 static void SetTopmostEnabled(bool enabled) {
     WhCompat::SetString(L"Appearance.AlwaysOnTop", enabled ? L"1" : L"0");
     WhTool_ModSettingsChanged();
-    HWND h = FindOverlay();
-    if (h) {
+    for (HWND h : SnapshotOverlayHwnds()) {
+        if (!h || !IsWindow(h)) continue;
         SetWindowPos(h, enabled ? HWND_TOPMOST : HWND_NOTOPMOST, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-        PostMessageW(h, kMsgNewEvent, 0, 0);
     }
+    PostToOverlays(kMsgNewEvent);
 }
 
 static bool IsTopmostConfig() {
@@ -42634,11 +44485,11 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             int next = (v >= 100) ? 80 : (v >= 80) ? 60 : (v >= 60) ? 40 : 100;
             WhCompat::SetString(L"Appearance.PillOpacity", std::to_wstring(next).c_str());
             WhTool_ModSettingsChanged();
-            HWND ov = FindOverlay(); if (ov) PostMessageW(ov, kMsgNewEvent, 0, 0);
+            PostToOverlays(kMsgNewEvent);
             return 0;
         }
         case ID_TRAY_SETTINGS: {
-            SettingsUI::Open(hwnd, [](){ WhTool_ModSettingsChanged(); HWND ov = FindOverlay(); if (ov) PostMessageW(ov, WM_APP + 0x443, 0, 0); });
+            SettingsUI::Open(hwnd, SettingsApplyCallback);
             return 0;
         }
         case ID_TRAY_EXIT:
@@ -42646,8 +44497,31 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         break;
+    case WM_COPYDATA: {
+        // Versioned settings-route IPC from any overlay process (or this one).
+        const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+        if (!cds || cds->dwData != SettingsUI::kRouteCopyDataMagic || !cds->lpData ||
+            cds->cbData != sizeof(SettingsUI::RouteRequest)) {
+            return 0;
+        }
+        SettingsUI::RouteRequest req{};
+        memcpy(&req, cds->lpData, sizeof(req));
+        if (req.version != SettingsUI::kRouteIpcVersion) return 0;
+        // The tray window is the owner so the single Settings window survives
+        // a live overlay restart when the user changes the monitor mode.
+        SettingsUI::Open(hwnd, SettingsApplyCallback, static_cast<int>(req.page));
+        if (SettingsUI::g_wnd && IsWindow(SettingsUI::g_wnd)) {
+            ShowWindow(SettingsUI::g_wnd, SW_RESTORE);
+            SetForegroundWindow(SettingsUI::g_wnd);
+        }
+        return 1;
+    }
+    case WM_APP_EXIT_FOR_UPDATE:
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         Tray::Remove();
+        DeskPulse::Updater::Shutdown();
         PostQuitMessage(0);
         return 0;
     }
@@ -42803,10 +44677,15 @@ static void Run() {
     }
 
     // Portable EXE moved since autostart was enabled: the Run value points to
-    // a path that no longer exists. Ask once on the main instance, before the
-    // per-monitor fan-out, whether to repoint the same Run entry to this file.
-    // Yes repairs the existing entry (no second mechanism); No removes it.
-    if (g_monitorArg == -999 && Autostart::IsStale()) {
+    // a path that no longer exists. Ask once on the main instance whether to
+    // repoint the same Run entry to this file. Yes repairs the existing entry
+    // (no second mechanism); No removes it. Automated tests can set
+    // DESKPULSE_TEST_NO_AUTOSTART_PROMPT=1 to launch a test build without a
+    // modal dialog (no registry changes are made in that case).
+    wchar_t testNoPrompt[8] = {};
+    const bool skipAutostartPrompt =
+        GetEnvironmentVariableW(L"DESKPULSE_TEST_NO_AUTOSTART_PROMPT", testNoPrompt, ARRAYSIZE(testNoPrompt)) > 0;
+    if (!skipAutostartPrompt && Autostart::IsStale()) {
         const std::wstring msg =
             L"Автозапуск DeskPulse указывает на старый путь:\n" + Autostart::StoredPath() +
             L"\n\nВосстановить автозапуск для текущего файла?\n" + Autostart::ExePath() +
@@ -42817,28 +44696,10 @@ static void Run() {
         else if (answer == IDNO) Autostart::SetEnabled(false);
     }
 
-    // If no monitor arg given, launch one instance per monitor.
-    auto monitors = ListMonitors();
-    if (g_monitorArg == -999 && monitors.size() > 1) {
-        std::wstring exe = Autostart::ExePath();
-        for (size_t i = 0; i < monitors.size(); i++) {
-            std::wstring cmd = L"\"" + exe + L"\" --monitor " + std::to_wstring((int)i + 1);
-            STARTUPINFOW si{}; si.cb = sizeof(si);
-            PROCESS_INFORMATION pi{};
-            std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-            buf.push_back(0);
-            if (CreateProcessW(exe.c_str(), buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            }
-        }
-        return;
-    }
-
-    // Single instance per monitor
-    std::wstring mutexName = L"Local\\DeskPulse.Standalone";
-    if (g_monitorArg != -999) mutexName += L".M" + std::to_wstring(g_monitorArg);
-    g_mutex = CreateMutexW(nullptr, TRUE, mutexName.c_str());
+    // Single application process for all monitors. The overlay manager inside
+    // this process creates one overlay window/thread per selected display
+    // according to Appearance.MonitorMode / Appearance.MonitorId.
+    g_mutex = CreateMutexW(nullptr, TRUE, L"Local\\DeskPulse.Standalone");
     if (g_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(g_mutex);
         g_mutex = nullptr;
@@ -42873,14 +44734,9 @@ static void Run() {
         }
     });
 
-    // Override monitor if specified
-    if (g_monitorArg != -999) {
-        { std::lock_guard<std::mutex> lock(WhCompat::Mutex()); WhCompat::Store()[L"Appearance.TargetMonitor"] = std::to_wstring(g_monitorArg); }
-        WhTool_ModSettingsChanged();
-    }
-
-    // Hidden tray window (only first monitor instance shows tray)
-    bool showTray = (g_monitorArg == -999 || g_monitorArg == 1);
+    // Hidden tray window (one per application process; single process now
+    // owns every monitor's overlay and all app-wide services).
+    const bool showTray = true;
     if (showTray) {
         WNDCLASSEXW wc = {};
         wc.cbSize = sizeof(wc);
@@ -42891,6 +44747,15 @@ static void Run() {
         g_trayHwnd = CreateWindowExW(0, kTrayClass, L"DeskPulse", WS_OVERLAPPED,
                                      CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                                      nullptr, nullptr, wc.hInstance, nullptr);
+        // The updater lives only in the tray-owner process, in short-lived
+        // worker threads created on demand. Monthly auto-check fetches release
+        // info only; nothing is downloaded or installed automatically.
+        DeskPulse::Updater::Init([] {
+            SettingsUI::NotifyUpdaterChanged();
+        }, [] {
+            BroadcastExitForUpdate();
+        });
+        DeskPulse::Updater::StartupMonthlyCheck();
     }
 
     MSG msg;

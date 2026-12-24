@@ -6,6 +6,9 @@
 #define IDI_APP_ICON 1
 IDI_APP_ICON ICON "@DESKPULSE_ICON_PATH@"
 
+#include "@DESKPULSE_RESOURCE_DIR@/updater_resources.h"
+IDR_UPDATER_HELPER RCDATA "DeskPulseUpdater-embedded.exe"
+
 #include "@DESKPULSE_RESOURCE_DIR@/media_icon_ids.h"
 IDR_MEDIA_ICON_YANDEX_MUSIC   RCDATA "@DESKPULSE_ICON_DIR@/yandex_music.png"
 IDR_MEDIA_ICON_SPOTIFY        RCDATA "@DESKPULSE_ICON_DIR@/spotify.png"

@@ -1,5 +1,11 @@
 #pragma once
-// Generated from CMakeLists.txt: single source of truth for the release name
-// and internal version shown in the application UI.
+// Generated from CMakeLists.txt: single source of truth for the release name,
+// internal version and tags shown in the application UI and used by the updater.
+#define DESKPULSE_PRODUCT_NAME L"DeskPulse"
 #define DESKPULSE_RELEASE_NAME L"@DESKPULSE_RELEASE_NAME@"
 #define DESKPULSE_VERSION_STRING L"@PROJECT_VERSION@"
+#define DESKPULSE_VERSION_TAG L"v@PROJECT_VERSION@"
+#define DESKPULSE_OFFICIAL_REPO L"@DESKPULSE_OFFICIAL_REPO@"
+#define DESKPULSE_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define DESKPULSE_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define DESKPULSE_VERSION_PATCH @PROJECT_VERSION_PATCH@

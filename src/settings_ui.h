@@ -32,13 +32,23 @@
 #include "wh_compat.h"
 #include "autostart.h"
 #include "DeskPulseVersion.h"
+#include "scene_registry.h"
+#include "updater.h"
+
+namespace Scenes = DeskPulse::Scenes;
 
 namespace SettingsUI {
 
 using Microsoft::WRL::ComPtr;
 
 // ── tiny setting helpers ─────────────────────────────────────────────────────
+struct MonitorOption {
+    std::wstring id;      // stable system monitor id (saved in Appearance.MonitorId)
+    std::wstring label;   // "Монитор N — W×H"
+    bool primary = false;
+};
 struct UiHooks {
+    std::vector<MonitorOption> (*listMonitors)() = nullptr;  // cached, no enumeration
     void (*clearClipboard)() = nullptr;
     void (*timerPrimary)() = nullptr;
     void (*timerReset)() = nullptr;
@@ -46,7 +56,21 @@ struct UiHooks {
     std::wstring (*timerPrimaryLabel)() = nullptr;
     std::wstring (*timerStatus)() = nullptr;
     std::wstring (*timerStats)() = nullptr;
+    void (*updateCheck)() = nullptr;
+    void (*updateDownload)() = nullptr;
+    void (*updateInstall)() = nullptr;
+    void (*updateOpenRelease)() = nullptr;
 };
+// Posted (not sent) to the Settings window when an update check or download
+// finishes on a background worker thread.
+inline constexpr UINT kUpdaterChangedMessage = WM_APP + 0x460;
+// Posted when the cached monitor list changes (hot-plug / topology change).
+inline constexpr UINT kMonitorsChangedMessage = WM_APP + 0x463;
+// Versioned settings-route IPC payload: {version, page}. Delivered with
+// WM_COPYDATA dwData = kRouteCopyDataMagic to the tray owner window.
+inline constexpr ULONG_PTR kRouteCopyDataMagic = 0x44505231;  // 'DPR1'
+inline constexpr DWORD kRouteIpcVersion = 1;
+struct RouteRequest { DWORD version; DWORD page; };
 inline UiHooks g_hooks;
 
 inline std::wstring GetStr(const wchar_t* k, const wchar_t* def = L"") {
@@ -91,9 +115,10 @@ inline void RestoreStore(const std::vector<std::pair<std::wstring, std::wstring>
     if (!lastScene.empty()) store[L"Scene.Last"] = lastScene;
 }
 
-// Every monitor runs its own DeskPulse instance. Live previews are forwarded to
-// all overlay windows with WM_COPYDATA; Save/Cancel broadcasts a reload so all
-// instances end up on the same saved state.
+// Single DeskPulse process hosts every selected monitor's overlay window. Live
+// previews are forwarded to overlay windows with WM_COPYDATA (the primary-role
+// overlay reloads the shared settings and wakes the others); Save/Cancel
+// broadcasts a reload so every overlay and the Settings window stay in sync.
 inline constexpr ULONG_PTR kSettingCopyDataMagic = 0x44505350;  // 'DPSP'
 inline constexpr UINT kReloadSettingsMessage = WM_APP + 0x451;
 
@@ -238,75 +263,53 @@ inline const NamedOption kIslandPositions[] = {
     {L"bottom-right", L"Снизу справа"},
 };
 constexpr int kIslandPositionCount = 6;
-
-struct TabRowDef { const wchar_t* kind; const wchar_t* label; const wchar_t* toggleKey; };
-inline const TabRowDef kTabRows[] = {
-    {L"watch", L"Watch", L"Modules.WatchTab"},
-    {L"volume", L"Volume", L"Modules.Volume"},
-    {L"hardware", L"System Monitor", L"Modules.HardwareMonitorModule"},
-    {L"bluetooth", L"Bluetooth", L"Modules.BluetoothTab"},
-    {L"calendarweather", L"Calendar / Weather", L"Modules.CalendarWeatherTab"},
-    {L"timer", L"DeskTimer", L"Modules.TimerModule"},
-    {L"files", L"Files", L"Modules.FileTrayModule"},
-    {L"clipboard", L"Clipboard", L"Modules.ClipboardTab"},
+// Global monitor mode (Appearance.MonitorMode). "all" is the default for
+// existing users; "single" shows the island only on Appearance.MonitorId.
+inline const NamedOption kMonitorModes[] = {
+    {L"all", L"Всех мониторах"},
+    {L"single", L"Одном мониторе"},
 };
-constexpr int kRowCount = 8;
+constexpr int kMonitorModeCount = 2;
+
+// A lightweight view of the unified scene registry (scene_registry.h). The
+// registry is the single source of truth for ids, titles, toggle keys, page
+// routing and default order.
+struct TabRowDef { const wchar_t* kind; const wchar_t* label; const wchar_t* toggleKey; };
+inline const TabRowDef* TabRowsData() {
+    static const TabRowDef rows[Scenes::kSceneCount] = {
+        {Scenes::Def(Scenes::Id::Watch).stableId, Scenes::Def(Scenes::Id::Watch).title, Scenes::Def(Scenes::Id::Watch).toggleKey},
+        {Scenes::Def(Scenes::Id::Volume).stableId, Scenes::Def(Scenes::Id::Volume).title, Scenes::Def(Scenes::Id::Volume).toggleKey},
+        {Scenes::Def(Scenes::Id::SystemMonitor).stableId, Scenes::Def(Scenes::Id::SystemMonitor).title, Scenes::Def(Scenes::Id::SystemMonitor).toggleKey},
+        {Scenes::Def(Scenes::Id::Bluetooth).stableId, Scenes::Def(Scenes::Id::Bluetooth).title, Scenes::Def(Scenes::Id::Bluetooth).toggleKey},
+        {Scenes::Def(Scenes::Id::CalendarWeather).stableId, Scenes::Def(Scenes::Id::CalendarWeather).title, Scenes::Def(Scenes::Id::CalendarWeather).toggleKey},
+        {Scenes::Def(Scenes::Id::DeskTimer).stableId, Scenes::Def(Scenes::Id::DeskTimer).title, Scenes::Def(Scenes::Id::DeskTimer).toggleKey},
+        {Scenes::Def(Scenes::Id::Files).stableId, Scenes::Def(Scenes::Id::Files).title, Scenes::Def(Scenes::Id::Files).toggleKey},
+        {Scenes::Def(Scenes::Id::Clipboard).stableId, Scenes::Def(Scenes::Id::Clipboard).title, Scenes::Def(Scenes::Id::Clipboard).toggleKey},
+    };
+    return rows;
+}
+constexpr int kRowCount = Scenes::kSceneCount;
 
 inline const TabRowDef* FindRowDef(const std::wstring& kind) {
-    for (const auto& d : kTabRows) {
-        if (kind == d.kind) return &d;
+    const TabRowDef* rows = TabRowsData();
+    for (int i = 0; i < kRowCount; ++i) {
+        if (kind == rows[i].kind) return &rows[i];
     }
     return nullptr;
 }
 inline bool IsVisibleKind(const std::wstring& kind) { return FindRowDef(kind) != nullptr; }
 
 inline std::wstring CanonicalSceneToken(std::wstring token) {
-    while (!token.empty() && (token.front() == L' ' || token.front() == L'\t' ||
-                               token.front() == L'\r' || token.front() == L'\n' ||
-                               token.front() == L'"' || token.front() == L'\'')) token.erase(token.begin());
-    while (!token.empty() && (token.back() == L' ' || token.back() == L'\t' ||
-                               token.back() == L'\r' || token.back() == L'\n' ||
-                               token.back() == L'"' || token.back() == L'\'')) token.pop_back();
-    for (wchar_t& c : token) c = static_cast<wchar_t>(towlower(c));
-    if (token == L"watch" || token == L"clock") return L"watch";
-    if (token == L"volume" || token == L"audio") return L"volume";
-    if (token == L"hardware" || token == L"systemmonitor" || token == L"system-monitor" ||
-        token == L"system_monitor") return L"hardware";
-    if (token == L"bluetooth") return L"bluetooth";
-    if (token == L"calendarweather" || token == L"calendar-weather" || token == L"calendar_weather" ||
-        token == L"calendar" || token == L"weather") return L"calendarweather";
-    if (token == L"timer" || token == L"desktimer") return L"timer";
-    if (token == L"files" || token == L"filetray" || token == L"file-tray" ||
-        token == L"file_tray") return L"files";
-    if (token == L"clipboard" || token == L"clipboardhistory" || token == L"clipboard-history" ||
-        token == L"clipboard_history") return L"clipboard";
-    return L"";
+    const int idx = Scenes::CanonicalIndexFromToken(std::move(token));
+    return idx < 0 ? std::wstring() : std::wstring(Scenes::DefAt(idx).stableId);
 }
 
 // All eight scene kinds in the saved order, including disabled scenes so their
 // position is remembered while they are hidden from the visible order list.
 inline std::vector<std::wstring> FullTabOrderFromStore() {
     std::vector<std::wstring> out;
-    bool explicitWatch = false;
-    bool sawAny = false;
-    const std::wstring raw = GetStr(L"Modules.TabOrder", L"");
-    size_t start = 0;
-    while (start <= raw.size()) {
-        const size_t comma = raw.find(L',', start);
-        std::wstring token = raw.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
-        const std::wstring canonical = CanonicalSceneToken(token);
-        if (canonical == L"watch") explicitWatch = true;
-        if (!canonical.empty()) {
-            sawAny = true;
-            if (std::find(out.begin(), out.end(), canonical) == out.end()) out.push_back(canonical);
-        }
-        if (comma == std::wstring::npos) break;
-        start = comma + 1;
-    }
-    if (!explicitWatch && sawAny) out.insert(out.begin(), L"watch");
-    for (const auto& d : kTabRows) {
-        const std::wstring kind = d.kind;
-        if (std::find(out.begin(), out.end(), kind) == out.end()) out.push_back(kind);
+    for (Scenes::Id id : Scenes::ParseOrder(GetStr(L"Modules.TabOrder", L""))) {
+        out.emplace_back(Scenes::Def(id).stableId);
     }
     return out;
 }
@@ -411,13 +414,14 @@ inline int g_visibleRowCount = 0;
 inline std::vector<std::wstring> g_sceneOrder;
 
 // Open dropdown list (Background / Theme / Island mode / Island position).
-enum class DropKind { None, Backdrop, Theme, IslandMode, IslandPosition };
+enum class DropKind { None, Backdrop, Theme, IslandMode, IslandPosition, MonitorMode, MonitorChoice };
 inline DropKind g_dropOpen = DropKind::None;
+inline std::vector<MonitorOption> g_monitorOptions;  // refreshed from cached monitor list
 constexpr float kRowsTopDip = 194.0f;
 constexpr float kRowHDip = 40.0f;
 constexpr float kContentTopDip = 76.0f;
 constexpr float kFooterReserveDip = 68.0f;
-constexpr float kMainContentBottomDip = 876.0f;
+constexpr float kMainContentBottomDip = 972.0f;
 inline int g_clientH = 0;
 inline int g_clientW = 0;
 inline float g_scrollY = 0.0f;
@@ -436,7 +440,7 @@ inline float SwatchCenterX(int i) {
 // They share one generic list renderer: every page is a vertical list of
 // toggles, choices, numbers, buttons, edit fields and info notes.
 enum class PageRowType { Toggle, Choice, Number, Button, Info, Edit };
-enum class PageAction { None, Toggle, Cycle, Number, ClearClipboard, TimerPrimary, TimerReset, TimerSkip, SelectAllDisks, SelectNoDisks };
+enum class PageAction { None, Toggle, Cycle, Number, ClearClipboard, TimerPrimary, TimerReset, TimerSkip, SelectAllDisks, SelectNoDisks, UpdateCheck, UpdateDownload, UpdateInstall, UpdateOpenRelease };
 
 inline HWND g_edit2 = nullptr;               // native edit for generic Edit rows (weather city / excluded apps)
 inline bool g_genericEditActive = false;
@@ -455,9 +459,11 @@ enum SettingsPage {
     PageDeskTimer,
     PageFiles,
     PageClipboard,
+    PageUpdates,
     PageCount
 };
 constexpr int kPageCount = PageCount;
+static_assert(kPageCount == static_cast<int>(Scenes::SettingsPage::Count), "settings pages must match the scene registry");
 inline D2D1_RECT_F g_pageTabs[kPageCount];
 
 struct PageRow {
@@ -496,6 +502,10 @@ inline POINT g_mouse{-1, -1};
 inline D2D1_RECT_F g_rcCardAppearance{}, g_rcCardStyle{}, g_rcCardSystem{}, g_rcCardInfo{};
 inline D2D1_RECT_F g_rcCardTabs{}, g_rcCardIsland{};
 inline D2D1_RECT_F g_rcBackdrop{}, g_rcTheme{}, g_rcIslandMode{}, g_rcIslandPosition{};
+inline D2D1_RECT_F g_rcMonitorMode{}, g_rcMonitorChoice{};
+inline bool g_rcMonitorChoiceVisible = false;
+inline bool g_monitorFallbackActive = false;
+inline std::wstring g_monitorFallbackLabel;
 inline D2D1_RECT_F g_rcOffsetXMinus{}, g_rcOffsetXPlus{}, g_rcOffsetYMinus{}, g_rcOffsetYPlus{};
 inline D2D1_RECT_F g_swatches[kAccentCount];
 inline D2D1_RECT_F g_rcOpacity{}, g_rcVolume{}, g_rcCityLabel{}, g_rcCity{};
@@ -519,6 +529,7 @@ enum : int {
     ID_SHAPE_BASE = 250,
     ID_OPACITY = 40, ID_VOLUME = 41,
     ID_ISLAND_MODE_FIELD, ID_ISLAND_POS_FIELD,
+    ID_MONITOR_MODE_FIELD, ID_MONITOR_CHOICE_FIELD,
     ID_OFFSET_X_MINUS, ID_OFFSET_X_PLUS, ID_OFFSET_Y_MINUS, ID_OFFSET_Y_PLUS,
     ID_DROPDOWN_ITEM_BASE = 60,
     ID_ROW_BASE = 100,  // + row*10 + (0 row, 1 checkbox, 2 up, 3 down)
@@ -635,20 +646,19 @@ inline void BuildPageRows() {
 
     switch (g_page) {
         case PageScenes:
-            toggle(L"Modules.WatchTab", L"Watch");
-            toggle(L"Modules.Volume", L"Volume");
-            toggle(L"Modules.HardwareMonitorModule", L"System Monitor");
-            toggle(L"Modules.BluetoothTab", L"Bluetooth");
-            toggle(L"Modules.CalendarWeatherTab", L"Calendar / Weather");
-            toggle(L"Modules.TimerModule", L"DeskTimer");
-            toggle(L"Modules.FileTrayModule", L"Files");
-            toggle(L"Modules.ClipboardTab", L"Clipboard");
-            info(L"Отключённая сцена скрывается из списка «Сцены и порядок», не участвует в переключении и не запускается в интерфейсе. Её настройки и данные сохраняются.");
-            info(L"Media Control — системная функция: показывается автоматически при активной медиасессии и не входит в порядок восьми сцен.");
+            for (const Scenes::SceneDef& def : Scenes::kScenes) {
+                if (def.id == Scenes::Id::Watch) {
+                    toggle(def.toggleKey, L"Watch (закреплена первой)", def.defaultEnabled);
+                } else {
+                    toggle(def.toggleKey, def.title, def.defaultEnabled);
+                }
+            }
+            info(L"Watch — закреплённая первая сцена: её можно отключить, но нельзя переместить ниже. Отключённая сцена скрывается из списка «Сцены и порядок», не участвует в переключении и не запускается в интерфейсе; её настройки и данные сохраняются.");
+            info(L"Media Control — динамическая сцена: при активной медиасессии появляется автоматически сразу после Watch (или первой, если Watch отключена) и исчезает вместе с сессией. В ручную сортировку она не входит и порядок остальных сцен не меняет.");
             toggle(L"Modules.Media", L"Media Control (системная функция)");
             break;
         case PageWatch:
-            info(L"Watch — сцена по умолчанию, когда нет активного медиаплеера.\nПри появлении медиаплеера открывается Media Control, после завершения — снова Watch.");
+            info(L"Watch — закреплённая первая сцена, когда включена; её можно отключить на вкладке «Сцены».\nПри появлении медиаплеера Media Control вставляется сразу после Watch, не заменяя её.");
             toggle(L"Modules.ShowSeconds", L"Показывать секунды", false);
             choice(L"Modules.ClockFormat", L"Формат времени",
                    {L"system", L"24h", L"12h"},
@@ -698,12 +708,13 @@ inline void BuildPageRows() {
         }
         case PageBluetooth:
             toggle(L"Modules.BluetoothIndicator", L"Показывать индикатор Bluetooth в компактной панели");
-            toggle(L"Modules.BluetoothLowBattery", L"Уведомления о низком заряде");
-            number(L"Modules.BtThresholdWarn", L"Порог предупреждения, %", 1, 100, 1, 30);
+            toggle(L"Modules.BluetoothLowBattery", L"Уведомления о заряде беспроводных устройств");
+            number(L"Modules.BtThresholdWarn", L"Порог первого предупреждения, %", 1, 100, 1, 30);
             number(L"Modules.BtThresholdLow", L"Низкий заряд, %", 1, 100, 1, 15);
             number(L"Modules.BtThresholdCritical", L"Критический заряд, %", 1, 100, 1, 5);
             toggle(L"Modules.BluetoothShowBattery", L"Показывать заряд устройств в сцене Bluetooth");
-            info(L"Например: заряд наушников 14% — появится предупреждение «Заряд 14% — подключите зарядку».\nУведомление срабатывает один раз при пересечении порога и повторяется только после заряда выше порога на 2%.");
+            info(L"Первый порог — обычное предупреждение, низкий заряд — усиленное, критический — остаётся на экране до подтверждённой зарядки устройства.\nУведомления первого уровня и низкого заряда закрываются после наведения курсора на остров и ухода с него.");
+            info(L"Порог срабатывает, когда заряд становится не выше значения, один раз за цикл разряда. Если значения конфликтуют, они упорядочиваются: первый порог ≥ низкий ≥ критический.\nЗарядка определяется системным признаком, а если Windows его не предоставляет — двумя последовательными повышениями заряда.");
             info(L"Устройства, не сообщающие заряд, показываются как «Неизвестно».");
             break;
         case PageCalendarWeather:
@@ -751,6 +762,44 @@ inline void BuildPageRows() {
             info(L"Clipboard — отдельная сцена истории буфера обмена.\nКлик по строке возвращает содержимое в буфер, Shift+клик добавляет запись в избранное, файлы можно перетаскивать в Проводник.");
             info(L"История хранится локально.\nОтключение сцены Clipboard останавливает захват, но не удаляет сохранённые записи.");
             break;
+        case PageUpdates: {
+            const DeskPulse::Updater::View v = DeskPulse::Updater::MakeView();
+            toggle(L"Updater.AutoCheck", L"Автоматически проверять обновления раз в месяц");
+            info(L"Установленная версия: " + v.installed);
+            info(L"Последняя проверка: " + v.lastCheck);
+            info(L"Статус: " + v.status);
+            if (!v.message.empty()) info(v.message);
+            if (v.hasUpdate) {
+                info(L"Доступный релиз: " + v.releaseLine);
+                info(L"Источник: " + v.sourceLine + L" · только официальные GitHub Releases, стабильные версии");
+                info(v.hashLine);
+                info(L"Изменения: " + v.notes);
+            } else {
+                info(L"Источник: github.com/DeskHunt/DeskPulse (HTTPS)");
+            }
+            {
+                PageRow r; r.type = PageRowType::Button; r.action = PageAction::UpdateCheck;
+                r.label = v.checking ? L"Проверка…" : L"Проверить обновления";
+                r.value = r.label;
+                g_pageRows.push_back(std::move(r));
+            }
+            if (v.hasUpdate) {
+                PageRow r; r.type = PageRowType::Button; r.action = PageAction::UpdateDownload;
+                r.label = v.downloading ? L"Загрузка…" : (v.manualOnly ? L"Открыть страницу релиза (ручное скачивание)" : L"Скачать обновление");
+                r.value = r.label;
+                g_pageRows.push_back(std::move(r));
+                PageRow open; open.type = PageRowType::Button; open.action = PageAction::UpdateOpenRelease;
+                open.label = L"Открыть страницу релиза на GitHub"; open.value = open.label;
+                g_pageRows.push_back(std::move(open));
+            }
+            if (v.readyToInstall) {
+                PageRow r; r.type = PageRowType::Button; r.action = PageAction::UpdateInstall;
+                r.label = L"Установить обновление…"; r.value = r.label;
+                g_pageRows.push_back(std::move(r));
+            }
+            info(L"Автоматическая проверка только узнаёт о новой версии и никогда не скачивает и не устанавливает её.\nЗагрузка начинается только по кнопке; установка — только после отдельного подтверждения и проверки SHA-256.");
+            break;
+        }
         default: break;
     }
 
@@ -897,6 +946,22 @@ inline void HandleGenericClick(int rowIndex, int sub) {
             break;
         case PageAction::TimerSkip:
             if (g_hooks.timerSkip) g_hooks.timerSkip();
+            break;
+        case PageAction::UpdateCheck:
+            if (g_hooks.updateCheck) g_hooks.updateCheck();
+            BuildPageRows();
+            g_dirty = true;
+            break;
+        case PageAction::UpdateDownload:
+            if (g_hooks.updateDownload) g_hooks.updateDownload();
+            BuildPageRows();
+            g_dirty = true;
+            break;
+        case PageAction::UpdateInstall:
+            if (g_hooks.updateInstall) g_hooks.updateInstall();
+            break;
+        case PageAction::UpdateOpenRelease:
+            if (g_hooks.updateOpenRelease) g_hooks.updateOpenRelease();
             break;
         default:
             break;
@@ -1081,6 +1146,47 @@ inline bool InMainContentViewport(int y) {
     return static_cast<float>(y) >= top && static_cast<float>(y) <= bottom;
 }
 
+// ── monitor selection helpers ────────────────────────────────────────────────
+// The monitor list itself is cached by the overlay manager; the hook only
+// copies that cache, so opening/painting Settings never enumerates displays.
+inline void RefreshMonitorOptions() {
+    g_monitorOptions.clear();
+    if (g_hooks.listMonitors) g_monitorOptions = g_hooks.listMonitors();
+}
+inline bool MonitorSingleMode() {
+    return _wcsicmp(GetStr(L"Appearance.MonitorMode", L"all").c_str(), L"single") == 0;
+}
+inline int MonitorOptionIndexForId(const std::wstring& id) {
+    if (id.empty()) return -1;
+    for (int i = 0; i < static_cast<int>(g_monitorOptions.size()); ++i) {
+        if (g_monitorOptions[static_cast<size_t>(i)].id == id) return i;
+    }
+    return -1;
+}
+inline int PrimaryMonitorOptionIndex() {
+    for (int i = 0; i < static_cast<int>(g_monitorOptions.size()); ++i) {
+        if (g_monitorOptions[static_cast<size_t>(i)].primary) return i;
+    }
+    return g_monitorOptions.empty() ? -1 : 0;
+}
+// The index shown as selected: saved monitor if present, otherwise the safe
+// fallback (primary available monitor). Sets g_monitorFallbackActive when the
+// saved monitor is temporarily unavailable (the saved id itself is kept).
+inline int EffectiveMonitorOptionIndex() {
+    const std::wstring saved = GetStr(L"Appearance.MonitorId", L"");
+    const int exact = MonitorOptionIndexForId(saved);
+    g_monitorFallbackActive = false;
+    if (exact >= 0) return exact;
+    const int fallback = PrimaryMonitorOptionIndex();
+    g_monitorFallbackActive = !saved.empty() && fallback >= 0 && g_monitorOptions[static_cast<size_t>(fallback)].id != saved;
+    return fallback;
+}
+inline std::wstring EffectiveMonitorLabel() {
+    const int idx = EffectiveMonitorOptionIndex();
+    if (idx < 0) return L"Нет доступных мониторов";
+    return g_monitorOptions[static_cast<size_t>(idx)].label;
+}
+
 inline void ComputeLayoutForRowGeometryOnly() {
     const float rowsTop = kRowsTopDip;
     for (int i = 0; i < kRowCount; ++i) {
@@ -1106,12 +1212,21 @@ inline void ComputeLayout() {
     g_rcCardInfo = MainRc(24, 664, 548, 770);
     // Right column
     g_rcCardTabs = MainRc(572, 82, 1096, 580);
-    g_rcCardIsland = MainRc(572, 594, 1096, 852);
+    g_rcCardIsland = MainRc(572, 594, 1096, 948);
 
     g_rcBackdrop = MainRc(330, 122, 530, 154);
     g_rcTheme = MainRc(330, 160, 530, 192);
     g_rcIslandMode = MainRc(816, 634, 1076, 666);
     g_rcIslandPosition = MainRc(816, 674, 1076, 706);
+    g_rcMonitorMode = MainRc(816, 714, 1076, 746);
+    g_rcMonitorChoice = MainRc(816, 754, 1076, 786);
+    g_rcMonitorChoiceVisible = MonitorSingleMode();
+    RefreshMonitorOptions();
+    if (g_rcMonitorChoiceVisible) {
+        EffectiveMonitorOptionIndex();
+    } else {
+        g_monitorFallbackActive = false;
+    }
 
     for (int i = 0; i < kAccentCount; ++i) {
         const float cx = SwatchCenterX(i);
@@ -1133,10 +1248,10 @@ inline void ComputeLayout() {
     g_rcAutostart = MainRc(36, 606, 538, 636);
 
     g_rcReset = MainRc(846, 532, 1076, 564);
-    g_rcOffsetXMinus = MainRc(990, 716, 1022, 744);
-    g_rcOffsetXPlus = MainRc(1036, 716, 1068, 744);
-    g_rcOffsetYMinus = MainRc(990, 756, 1022, 784);
-    g_rcOffsetYPlus = MainRc(1036, 756, 1068, 784);
+    g_rcOffsetXMinus = MainRc(990, 808, 1022, 836);
+    g_rcOffsetXPlus = MainRc(1036, 808, 1068, 836);
+    g_rcOffsetYMinus = MainRc(990, 848, 1022, 876);
+    g_rcOffsetYPlus = MainRc(1036, 848, 1068, 876);
 
     ComputeLayoutForRowGeometryOnly();
 
@@ -1144,25 +1259,25 @@ inline void ComputeLayout() {
     g_rcClose = Rc(wDip - 292, hDip - 48, wDip - 168, hDip - 12);
 
     // Settings page tabs in the header (ten compact tabs, one row).
-    static const float kTabW[kPageCount] = {86.0f, 62.0f, 62.0f, 70.0f, 122.0f, 88.0f, 136.0f, 88.0f, 54.0f, 78.0f};
+    static const float kTabW[kPageCount] = {72.0f, 52.0f, 54.0f, 56.0f, 104.0f, 72.0f, 122.0f, 74.0f, 44.0f, 70.0f, 88.0f};
     float tabX = 196.0f;
     for (int i = 0; i < kPageCount; ++i) {
         g_pageTabs[i] = Rc(tabX, 38.0f, tabX + kTabW[i], 68.0f);
-        tabX += kTabW[i] + 5.0f;
+        tabX += kTabW[i] + 4.0f;
     }
 }
 
 // ── tab order helpers ────────────────────────────────────────────────────────
 inline bool IsSceneToggleKey(const std::wstring& key) {
-    for (const auto& d : kTabRows) {
-        if (d.toggleKey && key == d.toggleKey) return true;
-    }
-    return false;
+    return Scenes::IsSceneToggleKey(key);
 }
 inline bool IsSceneActiveKind(const std::wstring& kind) {
     const TabRowDef* d = FindRowDef(kind);
     if (!d) return false;
     return !d->toggleKey || GetBool(d->toggleKey, true);
+}
+inline bool IsPinnedSceneKind(const std::wstring& kind) {
+    return kind == Scenes::Def(Scenes::Id::Watch).stableId;
 }
 
 // Visible rows are the active scenes in g_sceneOrder; disabled scenes keep
@@ -1193,6 +1308,14 @@ inline void WriteVisibleOrder() {
 
 inline void MoveRow(int from, int to) {
     if (from < 0 || from >= g_visibleRowCount || to < 0 || to >= g_visibleRowCount || from == to) return;
+    // Watch is pinned first while enabled: it cannot be moved down and no
+    // other scene can be placed above it.
+    const bool watchPinnedFirst = g_visibleRowCount > 0 && IsPinnedSceneKind(g_rows[0].kind);
+    if (watchPinnedFirst) {
+        if (from == 0) return;
+        if (to == 0) to = 1;
+        if (to == from) return;
+    }
     std::vector<std::wstring> visible;
     visible.reserve(static_cast<size_t>(g_visibleRowCount));
     for (int i = 0; i < g_visibleRowCount; ++i) visible.push_back(g_rows[i].kind);
@@ -1417,6 +1540,8 @@ inline D2D1_RECT_F DropdownFieldRect(DropKind kind) {
     if (kind == DropKind::Theme) return g_rcTheme;
     if (kind == DropKind::IslandMode) return g_rcIslandMode;
     if (kind == DropKind::IslandPosition) return g_rcIslandPosition;
+    if (kind == DropKind::MonitorMode) return g_rcMonitorMode;
+    if (kind == DropKind::MonitorChoice) return g_rcMonitorChoice;
     return D2D1::RectF();
 }
 inline int DropdownCount() {
@@ -1424,6 +1549,8 @@ inline int DropdownCount() {
     if (g_dropOpen == DropKind::Theme) return kThemeCount;
     if (g_dropOpen == DropKind::IslandMode) return kIslandModeCount;
     if (g_dropOpen == DropKind::IslandPosition) return kIslandPositionCount;
+    if (g_dropOpen == DropKind::MonitorMode) return kMonitorModeCount;
+    if (g_dropOpen == DropKind::MonitorChoice) return static_cast<int>(g_monitorOptions.size());
     return 0;
 }
 inline const NamedOption* DropdownOptions() {
@@ -1431,7 +1558,8 @@ inline const NamedOption* DropdownOptions() {
     if (g_dropOpen == DropKind::Theme) return kBaseThemes;
     if (g_dropOpen == DropKind::IslandMode) return kIslandModes;
     if (g_dropOpen == DropKind::IslandPosition) return kIslandPositions;
-    return nullptr;
+    if (g_dropOpen == DropKind::MonitorMode) return kMonitorModes;
+    return nullptr;  // MonitorChoice uses g_monitorOptions
 }
 inline int DropdownSelected() {
     if (g_dropOpen == DropKind::Backdrop) return g_backdropIndex;
@@ -1444,6 +1572,8 @@ inline int DropdownSelected() {
         }
         return 0;
     }
+    if (g_dropOpen == DropKind::MonitorMode) return MonitorSingleMode() ? 1 : 0;
+    if (g_dropOpen == DropKind::MonitorChoice) return EffectiveMonitorOptionIndex();
     return 0;
 }
 inline bool DropdownListRect(D2D1_RECT_F* out) {
@@ -1501,6 +1631,32 @@ inline void ChooseDropdownItem(int idx) {
             const std::wstring id = kIslandPositions[idx].id;
             if (GetStr(L"Appearance.Position", L"top-center") != id) {
                 PushSetting(L"Appearance.Position", id);
+            }
+        }
+    } else if (g_dropOpen == DropKind::MonitorMode) {
+        if (idx >= 0 && idx < kMonitorModeCount) {
+            const bool wantSingle = idx == 1;
+            bool changed = false;
+            changed |= SetAndBroadcast(L"Appearance.MonitorMode", wantSingle ? L"single" : L"all");
+            if (wantSingle) {
+                // When entering single-monitor mode without a usable saved id,
+                // persist the currently effective monitor (primary fallback).
+                RefreshMonitorOptions();
+                const int current = EffectiveMonitorOptionIndex();
+                const std::wstring saved = GetStr(L"Appearance.MonitorId", L"");
+                if (current >= 0 && MonitorOptionIndexForId(saved) < 0) {
+                    changed |= SetAndBroadcast(L"Appearance.MonitorId",
+                                               g_monitorOptions[static_cast<size_t>(current)].id);
+                }
+            }
+            if (changed) ApplyLive();
+        }
+    } else if (g_dropOpen == DropKind::MonitorChoice) {
+        RefreshMonitorOptions();
+        if (idx >= 0 && idx < static_cast<int>(g_monitorOptions.size())) {
+            const std::wstring id = g_monitorOptions[static_cast<size_t>(idx)].id;
+            if (GetStr(L"Appearance.MonitorId", L"") != id) {
+                PushSetting(L"Appearance.MonitorId", id);
             }
         }
     }
@@ -1574,6 +1730,8 @@ inline int HitTest(int x, int y) {
     if (!InMainContentViewport(y)) return ID_NONE;
     if (InRect(g_rcIslandMode, x, y)) return ID_ISLAND_MODE_FIELD;
     if (InRect(g_rcIslandPosition, x, y)) return ID_ISLAND_POS_FIELD;
+    if (InRect(g_rcMonitorMode, x, y)) return ID_MONITOR_MODE_FIELD;
+    if (MonitorSingleMode() && InRect(g_rcMonitorChoice, x, y)) return ID_MONITOR_CHOICE_FIELD;
     if (InRect(g_rcOffsetXMinus, x, y)) return ID_OFFSET_X_MINUS;
     if (InRect(g_rcOffsetXPlus, x, y)) return ID_OFFSET_X_PLUS;
     if (InRect(g_rcOffsetYMinus, x, y)) return ID_OFFSET_Y_MINUS;
@@ -1600,6 +1758,22 @@ inline int HitTest(int x, int y) {
     return ID_NONE;
 }
 
+// Switches the visible settings page in the already-open window without
+// touching the snapshot/draft, so an external "Настройки…" request never
+// discards unsaved edits.
+inline void SwitchPage(int page) {
+    if (page < 0 || page >= kPageCount) page = 0;
+    g_page = page;
+    g_scrollY = 0.0f;
+    g_edit2LoadedKey.clear();
+    CloseDropdown();
+    g_hot = 0;
+    g_dropOpen = DropKind::None;
+    BuildPageRows();
+    if (g_page == 0) LoadRowsFromStore();
+    if (g_wnd && IsWindow(g_wnd)) InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
 inline void HandleClick(int id, int x, int y) {
     if (g_dropOpen != DropKind::None) {
         if (id >= ID_DROPDOWN_ITEM_BASE && id < ID_DROPDOWN_ITEM_BASE + DropdownCount()) {
@@ -1610,13 +1784,7 @@ inline void HandleClick(int id, int x, int y) {
         return;
     }
     if (id >= 400 && id < 400 + kPageCount) {
-        g_page = id - 400;
-        g_scrollY = 0.0f;
-        g_edit2LoadedKey.clear();
-        CloseDropdown();
-        g_hot = 0;
-        BuildPageRows();
-        if (g_page == 0) LoadRowsFromStore();
+        SwitchPage(id - 400);
         return;
     }
     if (id >= 500) {
@@ -1642,6 +1810,18 @@ inline void HandleClick(int id, int x, int y) {
     }
     if (id == ID_ISLAND_POS_FIELD) {
         g_dropOpen = (g_dropOpen == DropKind::IslandPosition) ? DropKind::None : DropKind::IslandPosition;
+        g_hot = 0;
+        return;
+    }
+    if (id == ID_MONITOR_MODE_FIELD) {
+        g_dropOpen = (g_dropOpen == DropKind::MonitorMode) ? DropKind::None : DropKind::MonitorMode;
+        g_hot = 0;
+        return;
+    }
+    if (id == ID_MONITOR_CHOICE_FIELD) {
+        if (!MonitorSingleMode()) return;
+        RefreshMonitorOptions();
+        g_dropOpen = (g_dropOpen == DropKind::MonitorChoice) ? DropKind::None : DropKind::MonitorChoice;
         g_hot = 0;
         return;
     }
@@ -1671,6 +1851,7 @@ inline void HandleClick(int id, int x, int y) {
         if (sub == 2) { MoveRow(row, row - 1); return; }
         if (sub == 3) { MoveRow(row, row + 1); return; }
         if (sub == 0) {
+            if (IsPinnedSceneKind(g_rows[row].kind)) return;  // Watch stays first
             g_dragRow = row;
             g_dragStart = {x, y};
             g_dragMoved = false;
@@ -1792,7 +1973,8 @@ inline void DrawDropdownList() {
     if (!DropdownListRect(&list)) return;
     const int count = DropdownCount();
     const NamedOption* opts = DropdownOptions();
-    if (!opts || count <= 0) return;
+    const bool dynamicMonitors = (g_dropOpen == DropKind::MonitorChoice);
+    if ((!opts && !dynamicMonitors) || count <= 0) return;
     const float pad = P(4.0f), itemH = P(30.0f);
     const D2D1_RECT_F shadow = D2D1::RectF(list.left, list.top + P(4.0f), list.right, list.bottom + P(4.0f));
     FillRRect(shadow, P(10.0f), C(0x000000, g_lightTheme ? 0.22f : 0.45f));
@@ -1807,7 +1989,10 @@ inline void DrawDropdownList() {
         const bool hot = (g_hot == ID_DROPDOWN_ITEM_BASE + i);
         if (hot) FillRRect(item, P(7.0f), C(kColFieldHover));
         else if (selected) FillRRect(item, P(7.0f), C(kAccents[g_accentIndex].rgb, 0.15f));
-        DrawTxt(opts[i].label, g_fmtBodyMid.Get(),
+        const wchar_t* optionLabel = dynamicMonitors
+            ? g_monitorOptions[static_cast<size_t>(i)].label.c_str()
+            : opts[i].label;
+        DrawTxt(optionLabel, g_fmtBodyMid.Get(),
                 D2D1::RectF(item.left + P(12.0f), item.top, item.right - P(30.0f), item.bottom),
                 selected ? accent : C(kColText));
         if (selected) {
@@ -1822,7 +2007,8 @@ inline void DrawDropdownList() {
 inline void DrawPageTabs(const D2D1_COLOR_F& accent) {
     static const wchar_t* kLabels[kPageCount] = {
         L"Основное", L"Сцены", L"Watch", L"Volume", L"System Monitor",
-        L"Bluetooth", L"Calendar / Weather", L"DeskTimer", L"Files", L"Clipboard"
+        L"Bluetooth", L"Calendar / Weather", L"DeskTimer", L"Files", L"Clipboard",
+        L"Обновления"
     };
     for (int i = 0; i < kPageCount; ++i) {
         const D2D1_RECT_F& r = g_pageTabs[i];
@@ -2063,7 +2249,7 @@ inline void Paint(HWND hwnd) {
     DrawCard(g_rcCardTabs);
     {
         DrawTxt(L"Сцены и порядок", g_fmtH2.Get(), MainRc(582, 94, 1076, 116), C(kColText));
-        DrawTxt(L"Перетаскивайте строки или используйте стрелки", g_fmtSmallMid.Get(), MainRc(582, 118, 1086, 138), C(kColSubtle));
+        DrawTxt(L"Watch закреплена первой · остальные — перетаскиванием или стрелками", g_fmtSmallMid.Get(), MainRc(582, 118, 1086, 138), C(kColSubtle));
         DrawTxt(L"Включение и отключение сцен — на вкладке «Сцены»", g_fmtSmallMid.Get(), MainRc(582, 140, 1086, 160), C(kColMuted));
 
         FillRectC(MainRc(582, 188, 1086, 189), C(kColCardBorder));
@@ -2084,10 +2270,14 @@ inline void Paint(HWND hwnd) {
 
             const float cy = (row.row.top + row.row.bottom) * 0.5f;
             const D2D1_RECT_F lr = D2D1::RectF(row.row.left + P(16), row.row.top, row.up.left - P(8), row.row.bottom);
-            DrawTxt(def->label, g_fmtBodyMid.Get(), lr, C(kColText));
+            const bool pinnedFirst = IsPinnedSceneKind(row.kind);
+            const std::wstring rowLabel = pinnedFirst
+                ? std::wstring(def->label) + L"  ·  закреплена первой"
+                : std::wstring(def->label);
+            DrawTxt(rowLabel, g_fmtBodyMid.Get(), lr, C(kColText));
 
-            const bool upEnabled = i > 0;
-            const bool downEnabled = i + 1 < g_visibleRowCount;
+            const bool upEnabled = i > 0 && !pinnedFirst;
+            const bool downEnabled = i + 1 < g_visibleRowCount && !pinnedFirst;
             const bool upHot = upEnabled && g_hot == RowId(i, 2);
             const bool downHot = downEnabled && g_hot == RowId(i, 3);
             if (upHot) FillRRect(row.up, P(7.0f), C(kColFieldHover));
@@ -2137,6 +2327,22 @@ inline void Paint(HWND hwnd) {
         DrawSelectorField(g_rcIslandPosition, currentPosLabel,
                           g_dropOpen == DropKind::IslandPosition, g_hot == ID_ISLAND_POS_FIELD);
 
+        // Global display mode: all monitors (default) or one selected monitor.
+        RefreshMonitorOptions();
+        const bool monitorSingle = MonitorSingleMode();
+        DrawTxt(L"Отображать на", g_fmtBodyMid.Get(), MainRc(lx, 714, 806, 746), C(kColMuted));
+        DrawSelectorField(g_rcMonitorMode, monitorSingle ? L"Одном мониторе" : L"Всех мониторах",
+                          g_dropOpen == DropKind::MonitorMode, g_hot == ID_MONITOR_MODE_FIELD);
+        if (monitorSingle) {
+            DrawTxt(L"Монитор", g_fmtBodyMid.Get(), MainRc(lx, 754, 806, 786), C(kColMuted));
+            DrawSelectorField(g_rcMonitorChoice, EffectiveMonitorLabel(),
+                              g_dropOpen == DropKind::MonitorChoice, g_hot == ID_MONITOR_CHOICE_FIELD);
+            if (g_monitorFallbackActive) {
+                DrawTxt(L"Выбранный монитор недоступен — временно используется основной",
+                        g_fmtSmall.Get(), MainRc(lx, 786, 1086, 802), C(kColDanger));
+            }
+        }
+
         auto drawOffsetRow = [&](float y, const wchar_t* labelText, int value,
                                  const D2D1_RECT_F& minusRect, const D2D1_RECT_F& plusRect,
                                  int minusId, int plusId) {
@@ -2151,19 +2357,19 @@ inline void Paint(HWND hwnd) {
             DrawTxt(L"+", g_fmtBoldCenter.Get(), plusRect, plusHot ? accent : C(kColText));
             DrawTxt(std::to_wstring(value), g_fmtBoldRight.Get(), MainRc(880, y, 982, y + 34), accent);
         };
-        drawOffsetRow(714.0f, L"Отступ по горизонтали",
+        drawOffsetRow(806.0f, L"Отступ по горизонтали",
                       std::clamp(GetInt(L"Appearance.OffsetX", 0), -600, 600),
                       g_rcOffsetXMinus, g_rcOffsetXPlus, ID_OFFSET_X_MINUS, ID_OFFSET_X_PLUS);
-        drawOffsetRow(754.0f, L"Отступ от края по вертикали",
+        drawOffsetRow(846.0f, L"Отступ от края по вертикали",
                       std::clamp(GetInt(L"Appearance.OffsetY", 0), -200, 400),
                       g_rcOffsetYMinus, g_rcOffsetYPlus, ID_OFFSET_Y_MINUS, ID_OFFSET_Y_PLUS);
 
-        DrawTxt(L"Режим и положение применяются сразу.",
-                g_fmtSmall.Get(), MainRc(lx, 796, 1086, 812), C(kColSubtle));
+        DrawTxt(L"Режим, монитор и положение применяются сразу.",
+                g_fmtSmall.Get(), MainRc(lx, 892, 1086, 908), C(kColSubtle));
         DrawTxt(L"Сохранение — кнопкой «Сохранить».",
-                g_fmtSmall.Get(), MainRc(lx, 812, 1086, 828), C(kColSubtle));
+                g_fmtSmall.Get(), MainRc(lx, 908, 1086, 924), C(kColSubtle));
         DrawTxt(L"X — сдвиг вправо/влево, Y — отступ сверху или снизу.",
-                g_fmtSmall.Get(), MainRc(lx, 828, 1086, 844), C(kColSubtle));
+                g_fmtSmall.Get(), MainRc(lx, 924, 1086, 940), C(kColSubtle));
     }
     g_rt->PopAxisAlignedClip();
 
@@ -2310,6 +2516,10 @@ inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         const float mid = (g_rows[i].row.top + g_rows[i].row.bottom) * 0.5f;
                         if (static_cast<float>(y) >= mid) target = i;
                     }
+                    // Never drop above the pinned Watch row (when it is enabled).
+                    if (g_visibleRowCount > 0 && IsPinnedSceneKind(g_rows[0].kind) && g_dragRow > 0 && target == 0) {
+                        target = 1;
+                    }
                     if (target != g_dragRow) {
                         MoveRow(g_dragRow, target);
                         g_dragRow = target;
@@ -2371,8 +2581,11 @@ inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ScreenToClient(hwnd, &pt);
                 const int hit = HitTest(pt.x, pt.y);
                 if (hit >= ID_ROW_BASE) {
+                    const int row = (hit - ID_ROW_BASE) / 10;
                     const int sub = (hit - ID_ROW_BASE) % 10;
-                    SetCursor(LoadCursorW(nullptr, sub == 0 ? IDC_SIZEALL : IDC_HAND));
+                    const bool draggable = sub == 0 && row >= 0 && row < g_visibleRowCount &&
+                                           !IsPinnedSceneKind(g_rows[row].kind);
+                    SetCursor(LoadCursorW(nullptr, draggable ? IDC_SIZEALL : IDC_HAND));
                 } else if (hit != ID_NONE || (g_edit && GetFocus() == g_edit)) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 } else {
@@ -2401,6 +2614,19 @@ inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             break;
+        case kUpdaterChangedMessage:
+            // A background updater worker finished; refresh only if we are
+            // still alive and on (or returning to) the Updates page.
+            if (g_page == PageUpdates) BuildPageRows();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case kMonitorsChangedMessage:
+            // Monitor hot-plug / topology changed: refresh from the cached list
+            // without enumerating displays or recreating the window.
+            RefreshMonitorOptions();
+            ComputeLayout();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
             mmi->ptMinTrackSize.x = 1;
@@ -2443,9 +2669,24 @@ inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 // ── open / close ─────────────────────────────────────────────────────────────
-inline void Open(HWND owner, void (*applyFn)()) {
+// Notifies the open Settings window that updater state changed (safe to call
+// from any process/thread: only posts a message).
+inline void NotifyUpdaterChanged() {
+    HWND w = g_wnd;
+    if (w && IsWindow(w)) PostMessageW(w, kUpdaterChangedMessage, 0, 0);
+}
+inline void NotifyMonitorsChanged() {
+    HWND w = g_wnd;
+    if (w && IsWindow(w)) PostMessageW(w, kMonitorsChangedMessage, 0, 0);
+}
+
+inline void Open(HWND owner, void (*applyFn)(), int initialPage = 0) {
     g_applyFn = applyFn;
+    if (initialPage < 0 || initialPage >= kPageCount) initialPage = 0;
     if (g_wnd && IsWindow(g_wnd)) {
+        // Single settings window: activate the existing window and switch to
+        // the requested page; the unsaved draft/snapshot stay intact.
+        SwitchPage(initialPage);
         ShowWindow(g_wnd, SW_RESTORE);
         SetForegroundWindow(g_wnd);
         SetFocus(g_wnd);
@@ -2480,7 +2721,7 @@ inline void Open(HWND owner, void (*applyFn)()) {
     g_activeSlider = 0;
     g_dragRow = -1;
     g_dropOpen = DropKind::None;
-    g_page = 0;
+    g_page = initialPage;
     g_scrollY = 0.0f;
     g_scrollMax = 0.0f;
     g_clientH = 0;
@@ -2541,6 +2782,7 @@ inline void Open(HWND owner, void (*applyFn)()) {
     ComputeLayout();
     ComputeLayoutForRowGeometryOnly();
     LoadUiFromStore();
+    BuildPageRows();
     RefreshEditBrush();
     UpdateWindowChrome(g_wnd);
     UpdateEditGeometry(g_wnd);

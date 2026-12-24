@@ -119,7 +119,7 @@ struct ComScope {
     }
 };
 
-inline void Refresh() {
+inline bool Refresh() {
     ComScope com;
     State s;
     ComPtr<IMMDeviceEnumerator> en;
@@ -224,7 +224,7 @@ inline void Refresh() {
                    copy.micMuted ? 1 : 0, copy.outputName.c_str(), copy.inputName.c_str(), copy.outputs.size(),
                    copy.inputs.size());
         }
-        return;
+        return changed;
     }
 }
 
@@ -239,6 +239,32 @@ inline void ApplySystemReading(int percent, bool muted) {
     if (!g_state.valid || g_state.masterPercent != percent || g_state.muted != muted) {
         g_state.masterPercent = percent;
         g_state.muted = muted;
+        g_state.valid = true;
+        g_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Same fast path for the default microphone volume/mute callback, so the
+// microphone row never relies on a polling loop to stay current.
+inline void ApplySystemMicReading(int percent, bool muted) {
+    percent = std::clamp(percent, 0, 100);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_state.micPercent != percent || g_state.micMuted != muted || !g_state.micAvailable) {
+        g_state.micPercent = percent;
+        g_state.micMuted = muted;
+        g_state.micAvailable = true;
+        g_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Updates only the in-memory state (no COM / hardware write). Used while a
+// slider drag previews a new level between throttled hardware writes, so the
+// knob follows the pointer smoothly without a COM round-trip per mouse move.
+inline void PreviewMasterPercent(int pct) {
+    pct = std::clamp(pct, 0, 100);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_state.valid || g_state.masterPercent != pct) {
+        g_state.masterPercent = pct;
         g_state.valid = true;
         g_revision.fetch_add(1, std::memory_order_relaxed);
     }

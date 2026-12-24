@@ -15,6 +15,7 @@
 #include <cstdarg>
 #include <cwctype>
 #include <algorithm>
+#include "DeskPulseVersion.h"
 
 namespace WhCompat {
 
@@ -190,7 +191,7 @@ inline bool EnsureDataDirectoryWritable() {
 #define WH_MOD_ID L"dynamic-island-for-windows"
 #endif
 #ifndef WH_MOD_VERSION
-#define WH_MOD_VERSION L"1.0.0"
+#define WH_MOD_VERSION DESKPULSE_VERSION_STRING
 #endif
 
 inline bool Wh_GetModStoragePath(wchar_t* buf, size_t bufSize) {
