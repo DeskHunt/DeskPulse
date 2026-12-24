@@ -28,7 +28,7 @@ if not defined APP_EXE (
 rem --- 2. Read the application version from CMakeLists.txt --------------------
 set "APP_VERSION="
 for /f "tokens=3" %%v in ('findstr /r /c:"^project(DeskPulse VERSION " "%~dp0CMakeLists.txt"') do set "APP_VERSION=%%v"
-if not defined APP_VERSION set "APP_VERSION=1.2.2"
+if not defined APP_VERSION set "APP_VERSION=1.0.0"
 echo Application version: %APP_VERSION%
 
 rem --- 3. Stage only the files that belong in the installed application -------
@@ -44,7 +44,7 @@ if errorlevel 1 (
 
 copy /y "%APP_EXE%" "%STAGE%\DeskPulse.exe" >nul || goto :copy_fail
 copy /y "%~dp0LICENSE" "%STAGE%\LICENSE.txt" >nul || goto :copy_fail
-copy /y "%~dp0installer\THIRD-PARTY-NOTICES.txt" "%STAGE%\THIRD-PARTY-NOTICES.txt" >nul || goto :copy_fail
+copy /y "%~dp0THIRD-PARTY-NOTICES.txt" "%STAGE%\THIRD-PARTY-NOTICES.txt" >nul || goto :copy_fail
 
 set "STAGE_COUNT="
 for /f %%c in ('dir /b /a-d "%STAGE%" 2^>nul ^| find /c /v ""') do set "STAGE_COUNT=%%c"

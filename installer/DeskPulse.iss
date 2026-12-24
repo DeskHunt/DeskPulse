@@ -1,9 +1,9 @@
 ﻿; DeskPulse installer script for Inno Setup 6.7+
 ; Build with build_installer.bat (run from the project root) or:
-;   ISCC.exe /DAppVersion=1.2.5 installer\DeskPulse.iss
+;   ISCC.exe /DAppVersion=1.0.0 installer\DeskPulse.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.2.5"
+  #define AppVersion "1.0.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\build\installer-stage"
@@ -13,7 +13,7 @@
 AppId={{4F47E8AF-8D03-4810-A056-93DBEBB56A41}
 AppName=DeskPulse
 AppVersion={#AppVersion}
-AppVerName=DeskPulse {#AppVersion}
+AppVerName=DeskPulse V.1
 AppPublisher=DeskHunt
 AppComments=Панель виджетов для рабочего стола Windows
 AppCopyright=Copyright (C) 2026 DeskHunt

@@ -101,7 +101,7 @@ inline void Load() {
     }
 }
 
-inline void Save() {
+inline bool Save() {
     std::lock_guard<std::mutex> lock(Mutex());
     if (ConfigPath().empty()) ConfigPath() = DefaultConfigPath();
     std::string out;
@@ -117,7 +117,7 @@ inline void Save() {
     // before the new data is safely on disk.
     const std::wstring tmp = ConfigPath() + L".tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     const BOOL wrote = WriteFile(h, out.data(), (DWORD)out.size(), &written, nullptr);
     FlushFileBuffers(h);
@@ -126,7 +126,9 @@ inline void Save() {
         !MoveFileExW(tmp.c_str(), ConfigPath().c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
+        return false;
     }
+    return true;
 }
 
 inline std::wstring GetString(const std::wstring& key) {
@@ -188,7 +190,7 @@ inline bool EnsureDataDirectoryWritable() {
 #define WH_MOD_ID L"dynamic-island-for-windows"
 #endif
 #ifndef WH_MOD_VERSION
-#define WH_MOD_VERSION L"1.5.0"
+#define WH_MOD_VERSION L"1.0.0"
 #endif
 
 inline bool Wh_GetModStoragePath(wchar_t* buf, size_t bufSize) {

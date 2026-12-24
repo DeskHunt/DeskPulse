@@ -30,3 +30,18 @@ Google LLC (YouTube, YouTube Music, Google Chrome), Microsoft Corporation
 поставке) собран с помощью Inno Setup (https://jrsoftware.org/isinfo.php).
 Inno Setup не входит в состав установленной программы и не требуется для
 запуска одиночного файла DeskPulse.exe.
+
+4. Оригинальный проект Dynamic Island for Windows
+-------------------------------------------------
+DeskPulse создана на основе проекта Dynamic Island for Windows.
+Авторские права и уведомления оригинального проекта сохраняются.
+
+Copyright (c) 2026 devcode90
+
+Оригинальный проект: https://github.com/devcode90/Dynamic-Island-for-Windows
+Страница на Windhawk: https://windhawk.net/mods/dynamic-island-for-windows
+
+Оригинальный проект распространяется под лицензией MIT; полный текст
+лицензии и уведомления об авторских правах приведены в файле LICENSE.
+DeskPulse является самостоятельной переработкой и не претендует на авторство
+исходной программной основы.

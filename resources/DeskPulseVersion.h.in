@@ -1,0 +1,5 @@
+#pragma once
+// Generated from CMakeLists.txt: single source of truth for the release name
+// and internal version shown in the application UI.
+#define DESKPULSE_RELEASE_NAME L"@DESKPULSE_RELEASE_NAME@"
+#define DESKPULSE_VERSION_STRING L"@PROJECT_VERSION@"

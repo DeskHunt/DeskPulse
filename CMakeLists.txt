@@ -1,5 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.20)
-project(DeskPulse VERSION 1.2.5 LANGUAGES CXX RC)
+project(DeskPulse VERSION 1.0.0 LANGUAGES CXX RC)
+set(DESKPULSE_RELEASE_NAME "V.1")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,13 +21,18 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/DeskPulse.rc"
     @ONLY
 )
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/DeskPulseVersion.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/DeskPulseVersion.h"
+    @ONLY
+)
 
 add_executable(DeskPulse WIN32
     src/island.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/DeskPulse.rc"
 )
 
-target_include_directories(DeskPulse PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(DeskPulse PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}")
 
 target_compile_definitions(DeskPulse PRIVATE
     UNICODE

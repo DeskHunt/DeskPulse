@@ -7555,7 +7555,7 @@ namespace VolumeLayout {
     constexpr float kOutSliderLeft = 24.0f;
     constexpr float kOutSliderRight = 262.0f;
     constexpr float kOutSliderY = 104.0f;
-    constexpr float kSliderHitHalf = 14.0f;
+    constexpr float kSliderHitHalf = 18.0f;
     constexpr float kRowBtnLeft = 278.0f;
     constexpr float kRowBtnRight = 356.0f;
     constexpr float kOutCycleTop = 26.0f, kOutCycleBottom = 46.0f;
@@ -7964,22 +7964,24 @@ inline bool UsesDwmBackdrop(BackdropMaterial material) {
     return material == BackdropMaterial::Blur || material == BackdropMaterial::Acrylic;
 }
 
-// One entry of the tab strip that can be reordered by the user (Modules.TabOrder).
-// Primary is not orderable: it is always the first tab (Media while something is
-// playing, Time otherwise).
+// User-orderable scenes. Primary is Media Control: a system function shown
+// automatically while a media session is active and never part of the eight
+// user scenes. Legacy kinds are kept only for parsing old Scene.Last tokens.
 enum class TabKind : uint8_t {
     Primary = 0,
-    Calendar,
-    Weather,
-    AirQuality,
-    Transfers,
+    Watch,
+    Volume,
     Hardware,
+    Bluetooth,
+    CalendarWeather,
+    Timer,
     FileTray,
     Clipboard,
-    Bluetooth,
-    Volume,
-    Timer,
-    Lyrics,
+    LegacyWeather,
+    LegacyAirQuality,
+    LegacyTransfers,
+    LegacyLyrics,
+    Count
 };
 
 enum class ContourBorderMode {
@@ -8022,6 +8024,8 @@ struct Settings {
     bool statusCountdownProgress = false;
     bool battery = true;
     bool volume = true;
+    bool watchTab = true;          // Modules.WatchTab: the Watch scene
+    bool calendarWeatherTab = true; // Modules.CalendarWeatherTab: merged Calendar / Weather scene
     bool brightness = true;
     CalendarAccentMode calendarAccent = CalendarAccentMode::Accent;
     bool privacyDots = true;
@@ -8971,7 +8975,8 @@ std::weak_ptr<winrt::handle> g_toastWake;
 HWINEVENTHOOK g_toastShowHook = nullptr;
 HANDLE g_bluetoothThread = nullptr;
 std::atomic<bool> g_running = false;
-std::atomic<int> g_idleTab = 0;
+std::atomic<int> g_selectedSceneKind{static_cast<int>(TabKind::Watch)};
+std::atomic<bool> g_mediaPlanContext{false};
 // User-chosen dashboard scene (TabKind as int; -1 = not read from config yet).
 // Automatic/transient scenes never overwrite it.
 std::atomic<int> g_userSceneKind{-1};
@@ -9039,6 +9044,7 @@ std::atomic<int> g_clipHoverAction{-1}; // 2 = remove row, -2 = clear selection
 std::atomic<uint64_t> g_clipFlashId{0};   // the entry just copied again: its row says "Copied"
 std::atomic<double> g_clipFlashUntil{0.0};
 std::vector<ClipRow> g_clipRows;          // the list itself, newest first (g_stateMutex)
+std::atomic<bool> g_clipHistoryReady{false};  // startup history read finished; later re-enables reload from disk
 std::atomic<bool> g_trayDragOver{false};      // a file drag from outside is hovering the island
 std::atomic<bool> g_trayInternalDrag{false};  // a drag that started from the tray itself is running
 
@@ -9048,6 +9054,7 @@ HANDLE g_privacyWake = nullptr;
 void ClipHistoryCapture(HWND hwnd);
 void ClipHistoryLoad();
 void ClipHistoryClear();
+void ClipHistoryUnload();
 void ClipCopyBack(HWND hwnd, uint64_t id);
 void ClipToggleFavorite(uint64_t id);
 void ClipRemove(const std::vector<uint64_t>& ids);
@@ -9123,6 +9130,7 @@ std::atomic<double> g_btTabSeenAt{0.0};
 // The weather card (render thread draws, window thread clicks): Sky page open, and where its chip and hero are, in
 // content units. g_skyPaused: battery saver is on, so the sky stands still.
 bool g_weatherSkyPage = false;
+int g_calendarWeatherPage = 0;  // 0 = Weather, 1 = Calendar (inside the merged scene)
 D2D1_RECT_F g_weatherChipHit{};
 D2D1_RECT_F g_weatherHeroHit{};
 std::atomic<double> g_weatherTabSeenAt{0.0};
@@ -9420,55 +9428,89 @@ std::wstring FormatWithName(const wchar_t* format, const std::wstring& name) {
 // media is available; with "pin lyrics first" it sits at index 0 and pushes
 // Primary to index 1.
 
-inline const std::pair<TabKind, const wchar_t*>& TabKindIdTable(int index) {
-    static const std::pair<TabKind, const wchar_t*> kTable[] = {
-        {TabKind::Calendar, L"calendar"},   {TabKind::Weather, L"weather"},
-        {TabKind::AirQuality, L"airquality"},{TabKind::Transfers, L"transfers"},
-        {TabKind::Hardware, L"hardware"},   {TabKind::FileTray, L"filetray"},
-        {TabKind::Clipboard, L"clipboard"}, {TabKind::Bluetooth, L"bluetooth"},
-        {TabKind::Volume, L"volume"},       {TabKind::Timer, L"timer"},
-        {TabKind::Lyrics, L"lyrics"},
-    };
-    return kTable[index];
+inline bool IsUserSceneKind(TabKind kind) {
+    return kind >= TabKind::Watch && kind <= TabKind::Clipboard;
 }
-constexpr int kTabKindIdCount = 11;
+
+inline const wchar_t* TabKindStableId(TabKind kind) {
+    switch (kind) {
+        case TabKind::Primary: return L"primary";
+        case TabKind::Watch: return L"watch";
+        case TabKind::Volume: return L"volume";
+        case TabKind::Hardware: return L"hardware";
+        case TabKind::Bluetooth: return L"bluetooth";
+        case TabKind::CalendarWeather: return L"calendarweather";
+        case TabKind::Timer: return L"timer";
+        case TabKind::FileTray: return L"files";
+        case TabKind::Clipboard: return L"clipboard";
+        default: return L"";
+    }
+}
+
+// Parses both V.1 tokens and the legacy names from earlier configs. Unknown or
+// removed order tokens (airquality, transfers, lyrics) return TabKind::Count.
+inline TabKind ParseTabKindToken(std::wstring token) {
+    while (!token.empty() && (token.front() == L' ' || token.front() == L'\t' ||
+                               token.front() == L'\r' || token.front() == L'\n' ||
+                               token.front() == L'"' || token.front() == L'\'')) {
+        token.erase(token.begin());
+    }
+    while (!token.empty() && (token.back() == L' ' || token.back() == L'\t' ||
+                               token.back() == L'\r' || token.back() == L'\n' ||
+                               token.back() == L'"' || token.back() == L'\'')) {
+        token.pop_back();
+    }
+    if (token.empty()) return TabKind::Count;
+    for (wchar_t& c : token) c = static_cast<wchar_t>(towlower(c));
+    if (token == L"primary" || token == L"main" || token == L"media") return TabKind::Primary;
+    if (token == L"watch" || token == L"clock") return TabKind::Watch;
+    if (token == L"volume" || token == L"audio") return TabKind::Volume;
+    if (token == L"hardware" || token == L"systemmonitor" || token == L"system-monitor" ||
+        token == L"system_monitor") return TabKind::Hardware;
+    if (token == L"bluetooth") return TabKind::Bluetooth;
+    if (token == L"calendarweather" || token == L"calendar-weather" || token == L"calendar_weather" ||
+        token == L"calendar" || token == L"weather") return TabKind::CalendarWeather;
+    if (token == L"timer" || token == L"desktimer") return TabKind::Timer;
+    if (token == L"files" || token == L"filetray" || token == L"file-tray" ||
+        token == L"file_tray") return TabKind::FileTray;
+    if (token == L"clipboard" || token == L"clipboardhistory" || token == L"clipboard-history" ||
+        token == L"clipboard_history") return TabKind::Clipboard;
+    if (token == L"airquality" || token == L"air-quality" || token == L"transfers" ||
+        token == L"lyrics") return TabKind::Count;  // retired standalone tabs
+    return TabKind::Count;
+}
 
 inline std::vector<TabKind> DefaultTabOrder() {
-    std::vector<TabKind> order;
-    for (int i = 0; i < kTabKindIdCount; ++i) order.push_back(TabKindIdTable(i).first);
-    return order;
+    return {TabKind::Watch, TabKind::Volume, TabKind::Hardware, TabKind::Bluetooth,
+            TabKind::CalendarWeather, TabKind::Timer, TabKind::FileTray, TabKind::Clipboard};
 }
 
 inline std::vector<TabKind> ParseTabOrder(const std::wstring& raw) {
     std::vector<TabKind> order;
+    bool explicitWatch = false;
+    bool sawAnyScene = false;
     size_t start = 0;
     while (start <= raw.size()) {
         const size_t comma = raw.find(L',', start);
-        std::wstring token = raw.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
-        while (!token.empty() && (token.front() == L' ' || token.front() == L'\t' || token.front() == L'\r' || token.front() == L'\n')) token.erase(token.begin());
-        while (!token.empty() && (token.back() == L' ' || token.back() == L'\t' || token.back() == L'\r' || token.back() == L'\n')) token.pop_back();
-        TabKind found = TabKind::Primary;
-        for (int i = 0; i < kTabKindIdCount; ++i) {
-            if (_wcsicmp(token.c_str(), TabKindIdTable(i).second) == 0) {
-                found = TabKindIdTable(i).first;
-                break;
-            }
-        }
-        if (found != TabKind::Primary) {
-            bool duplicate = false;
-            for (TabKind existing : order) duplicate = duplicate || existing == found;
-            if (!duplicate) order.push_back(found);
+        const std::wstring token = raw.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
+        const TabKind kind = ParseTabKindToken(token);
+        if (kind == TabKind::Watch) explicitWatch = true;
+        if (IsUserSceneKind(kind)) {
+            sawAnyScene = true;
+            if (std::find(order.begin(), order.end(), kind) == order.end()) order.push_back(kind);
+        } else if (kind == TabKind::Primary) {
+            sawAnyScene = true;
         }
         if (comma == std::wstring::npos) break;
         start = comma + 1;
     }
-    // Append anything the saved value did not mention so new tab kinds keep
-    // showing up after an upgrade instead of disappearing.
-    for (int i = 0; i < kTabKindIdCount; ++i) {
-        const TabKind kind = TabKindIdTable(i).first;
-        bool present = false;
-        for (TabKind existing : order) present = present || existing == kind;
-        if (!present) order.push_back(kind);
+    // Migrating a legacy order: Watch did not exist before V.1, so put the new
+    // default scene first while keeping the user's existing relative order.
+    if (!explicitWatch && sawAnyScene) order.insert(order.begin(), TabKind::Watch);
+    // Append anything the saved value did not mention so new scenes keep
+    // showing up instead of disappearing after an upgrade.
+    for (TabKind kind : DefaultTabOrder()) {
+        if (std::find(order.begin(), order.end(), kind) == order.end()) order.push_back(kind);
     }
     return order;
 }
@@ -9476,13 +9518,9 @@ inline std::vector<TabKind> ParseTabOrder(const std::wstring& raw) {
 inline std::wstring TabOrderToString(const std::vector<TabKind>& order) {
     std::wstring out;
     for (TabKind kind : order) {
-        for (int i = 0; i < kTabKindIdCount; ++i) {
-            if (TabKindIdTable(i).first == kind) {
-                if (!out.empty()) out += L",";
-                out += TabKindIdTable(i).second;
-                break;
-            }
-        }
+        if (!IsUserSceneKind(kind)) continue;
+        if (!out.empty()) out += L",";
+        out += TabKindStableId(kind);
     }
     return out;
 }
@@ -9498,113 +9536,119 @@ struct TabPlan {
 };
 
 inline bool TabKindIsActive(TabKind kind, const Settings& settings, bool mediaView) {
+    (void)mediaView;
     switch (kind) {
-        case TabKind::Calendar: return settings.calendarTab;
-        case TabKind::Weather: return settings.weather;
-        case TabKind::AirQuality: return settings.weather && settings.airQuality;
-        case TabKind::Transfers: return settings.transfers;
+        case TabKind::Primary: return true;  // only added by BuildTabPlan in media view
+        case TabKind::Watch: return settings.watchTab;
+        case TabKind::Volume: return settings.volume;
         case TabKind::Hardware: return settings.hardwareMonitorModule;
+        case TabKind::Bluetooth: return settings.bluetoothTab;
+        case TabKind::CalendarWeather: return settings.calendarWeatherTab;
+        case TabKind::Timer: return settings.timerEnabled;
         case TabKind::FileTray: return settings.fileTrayModule;
         case TabKind::Clipboard: return settings.clipboardTab;
-        case TabKind::Bluetooth: return settings.bluetoothTab;
-        case TabKind::Volume: return settings.volume;
-        case TabKind::Timer: return settings.timerEnabled;
-        // There is no separate Lyrics tab any more: lyrics live in the media
-        // player behind its lyrics button. Kept in the enum/order parser only so
-        // older Modules.TabOrder values stay valid.
-        case TabKind::Lyrics: return false;
         default: return false;
     }
 }
 
 inline TabPlan BuildTabPlan(const Settings& settings, bool mediaView) {
-    (void)mediaView;
     TabPlan plan;
-    plan.tabs.push_back(TabKind::Primary);
+    if (mediaView) plan.tabs.push_back(TabKind::Primary);
     std::vector<TabKind> order = settings.tabOrder;
     if (order.empty()) order = DefaultTabOrder();
     for (TabKind kind : order) {
+        if (!IsUserSceneKind(kind)) continue;
         if (!TabKindIsActive(kind, settings, mediaView)) continue;
         plan.tabs.push_back(kind);
     }
     return plan;
 }
 
-// The tab strip is the same in the idle and media views now (only the meaning
-// of the primary tab changes), so one plan covers both.
+// The tab plan always reflects the surface currently being drawn or clicked:
+// media view has Media Control as an extra first tab, idle view has only scenes.
 inline TabPlan CurrentTabPlan(const Settings& settings) {
-    return BuildTabPlan(settings, false);
+    return BuildTabPlan(settings, g_mediaPlanContext.load(std::memory_order_relaxed));
 }
 
 inline int ActiveTabCount(const Settings& settings) {
     return static_cast<int>(CurrentTabPlan(settings).tabs.size());
 }
 
-inline std::wstring TabKindStableId(TabKind kind) {
-    if (kind == TabKind::Primary) return L"primary";
-    for (int i = 0; i < kTabKindIdCount; ++i) {
-        if (TabKindIdTable(i).first == kind) return TabKindIdTable(i).second;
-    }
-    return L"primary";
-}
-
 inline bool ParseStableTabKind(const std::wstring& raw, TabKind* out) {
-    std::wstring token = raw;
-    while (!token.empty() && (token.front() == L' ' || token.front() == L'\t' || token.front() == L'\r' || token.front() == L'\n')) token.erase(token.begin());
-    while (!token.empty() && (token.back() == L' ' || token.back() == L'\t' || token.back() == L'\r' || token.back() == L'\n')) token.pop_back();
-    if (token.empty() || !out) return false;
-    if (_wcsicmp(token.c_str(), L"primary") == 0 || _wcsicmp(token.c_str(), L"main") == 0) {
-        *out = TabKind::Primary;
+    if (!out) return false;
+    const TabKind kind = ParseTabKindToken(raw);
+    if (kind == TabKind::Primary) {
+        *out = kind;
         return true;
     }
-    for (int i = 0; i < kTabKindIdCount; ++i) {
-        if (_wcsicmp(token.c_str(), TabKindIdTable(i).second) == 0) {
-            *out = TabKindIdTable(i).first;
-            return true;
-        }
+    if (IsUserSceneKind(kind)) {
+        *out = kind;
+        return true;
     }
     return false;
 }
 
+inline TabKind SelectedSceneKind() {
+    const int raw = g_selectedSceneKind.load(std::memory_order_relaxed);
+    if (raw == static_cast<int>(TabKind::Primary)) return TabKind::Primary;
+    if (raw >= static_cast<int>(TabKind::Watch) && raw <= static_cast<int>(TabKind::Clipboard)) {
+        return static_cast<TabKind>(raw);
+    }
+    return TabKind::Watch;
+}
+
 inline TabKind DesiredUserSceneKind() {
     const int saved = g_userSceneKind.load(std::memory_order_relaxed);
-    if (saved >= static_cast<int>(TabKind::Primary) && saved <= static_cast<int>(TabKind::Lyrics)) {
+    if (saved >= static_cast<int>(TabKind::Watch) && saved <= static_cast<int>(TabKind::Clipboard)) {
         return static_cast<TabKind>(saved);
     }
-    TabKind kind = TabKind::Primary;
+    TabKind kind = TabKind::Watch;
     const std::wstring raw = WhCompat::GetString(L"Scene.Last");
-    if (!raw.empty()) ParseStableTabKind(raw, &kind);
+    if (!raw.empty()) {
+        TabKind parsed = TabKind::Watch;
+        if (ParseStableTabKind(raw, &parsed) && IsUserSceneKind(parsed)) kind = parsed;
+    }
     g_userSceneKind.store(static_cast<int>(kind), std::memory_order_relaxed);
     return kind;
 }
 
-// Index of `kind` in the active tab plan. If that module is disabled or
-// unavailable, fall back to the nearest active tab in the configured order.
+inline void PersistUserSceneKind(TabKind kind) {
+    if (!IsUserSceneKind(kind)) return;
+    g_userSceneKind.store(static_cast<int>(kind), std::memory_order_relaxed);
+    WhCompat::SetString(L"Scene.Last", TabKindStableId(kind));
+}
+
+// Index of `kind` in the current plan. If that scene is disabled or unavailable
+// (or Primary is requested in idle view), fall back to the nearest active scene
+// in the saved order, then to the first available tab.
 inline int ResolveSceneIndex(TabKind kind, const Settings& settings) {
-    const TabPlan plan = BuildTabPlan(settings, false);
+    const TabPlan plan = CurrentTabPlan(settings);
+    if (plan.tabs.empty()) return 0;
     const int direct = plan.IndexOf(kind);
     if (direct >= 0) return direct;
-    std::vector<TabKind> full;
-    full.push_back(TabKind::Primary);
+    if (kind == TabKind::Primary) {
+        const int watchIdx = plan.IndexOf(TabKind::Watch);
+        return watchIdx >= 0 ? watchIdx : 0;
+    }
     std::vector<TabKind> order = settings.tabOrder;
     if (order.empty()) order = DefaultTabOrder();
-    for (TabKind k : order) {
-        if (k == TabKind::Primary || k == TabKind::Lyrics) continue;
-        if (std::find(full.begin(), full.end(), k) == full.end()) full.push_back(k);
+    size_t pos = 0;
+    bool found = false;
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (order[i] == kind) { pos = i; found = true; break; }
     }
-    int want = 0;
-    for (size_t i = 0; i < full.size(); ++i) {
-        if (full[i] == kind) { want = static_cast<int>(i); break; }
+    if (!found) {
+        const int watchIdx = plan.IndexOf(TabKind::Watch);
+        return watchIdx >= 0 ? watchIdx : 0;
     }
-    for (size_t d = 1; d < full.size(); ++d) {
-        const int right = want + static_cast<int>(d);
-        if (right < static_cast<int>(full.size())) {
-            const int idx = plan.IndexOf(full[static_cast<size_t>(right)]);
+    for (size_t d = 0; d < order.size(); ++d) {
+        const size_t right = pos + d;
+        if (right < order.size()) {
+            const int idx = plan.IndexOf(order[right]);
             if (idx >= 0) return idx;
         }
-        const int left = want - static_cast<int>(d);
-        if (left >= 0) {
-            const int idx = plan.IndexOf(full[static_cast<size_t>(left)]);
+        if (d > 0 && pos >= d) {
+            const int idx = plan.IndexOf(order[pos - d]);
             if (idx >= 0) return idx;
         }
     }
@@ -9615,14 +9659,20 @@ inline int UserSceneIndex(const Settings& settings) {
     return ResolveSceneIndex(DesiredUserSceneKind(), settings);
 }
 
-inline void PersistUserSceneKind(TabKind kind) {
-    g_userSceneKind.store(static_cast<int>(kind), std::memory_order_relaxed);
-    WhCompat::SetString(L"Scene.Last", TabKindStableId(kind));
+inline void SelectSceneKind(TabKind kind, bool persist) {
+    if (kind != TabKind::Primary && !IsUserSceneKind(kind)) kind = TabKind::Watch;
+    g_selectedSceneKind.store(static_cast<int>(kind), std::memory_order_relaxed);
+    if (persist && IsUserSceneKind(kind)) PersistUserSceneKind(kind);
+    if (kind == TabKind::Volume) {
+        std::lock_guard lock(g_stateMutex);
+        g_state.volume.active = false;  // the dashboard itself shows the current level
+    }
+    g_layoutDirty = true;
 }
 
 inline int NormalizedTabIndex(const Settings& settings) {
-    const TabPlan plan = BuildTabPlan(settings, false);
-    const int total = std::max(1, static_cast<int>(plan.tabs.size()));
+    const TabPlan plan = CurrentTabPlan(settings);
+    if (plan.tabs.empty()) return 0;
     if (NowSeconds() < g_transientSceneUntil.load(std::memory_order_relaxed)) {
         const int kind = g_transientSceneKind.load(std::memory_order_relaxed);
         if (kind >= 0) {
@@ -9630,24 +9680,35 @@ inline int NormalizedTabIndex(const Settings& settings) {
             if (idx >= 0) return idx;
         }
     }
-    const int raw = g_idleTab.load(std::memory_order_relaxed);
-    return ((raw % total) + total) % total;
+    return ResolveSceneIndex(SelectedSceneKind(), settings);
 }
 
-// Index of the primary (media while playing) tab, always 0 now that Lyrics is
-// no longer a separate tab.
+inline TabKind CurrentDashboardKind(const Settings& settings) {
+    const TabPlan plan = CurrentTabPlan(settings);
+    if (plan.tabs.empty()) return TabKind::Primary;
+    int idx = NormalizedTabIndex(settings);
+    if (idx < 0 || idx >= static_cast<int>(plan.tabs.size())) idx = 0;
+    return plan.tabs[static_cast<size_t>(idx)];
+}
+
+// Index of Media Control (always 0 in the media plan).
 int MediaTabIndex(const Settings& settings) {
-    return std::max(0, CurrentTabPlan(settings).IndexOf(TabKind::Primary));
+    return CurrentTabPlan(settings).IndexOf(TabKind::Primary);
 }
 
 int WeatherTabIndexIn(const Settings& settings, bool mediaView) {
-    return settings.weather ? BuildTabPlan(settings, mediaView).IndexOf(TabKind::Weather) : -1;
+    return settings.calendarWeatherTab ? BuildTabPlan(settings, mediaView).IndexOf(TabKind::CalendarWeather) : -1;
 }
 
-bool AirQualityTabOn(const Settings& settings) { return settings.weather && settings.airQuality; }
+bool AirQualityTabOn(const Settings& settings) {
+    (void)settings;
+    return false;  // Air Quality is not a separate user scene in V.1
+}
 
 int TransfersTabIndexIn(const Settings& settings, bool mediaView) {
-    return settings.transfers ? BuildTabPlan(settings, mediaView).IndexOf(TabKind::Transfers) : -1;
+    (void)mediaView;
+    (void)settings;
+    return -1;  // Transfers is not a separate user scene in V.1
 }
 
 int HardwareMonitorTabIndex(const Settings& settings) {
@@ -9666,22 +9727,19 @@ int VolumeTabIndex(const Settings& settings) {
     return settings.volume ? CurrentTabPlan(settings).IndexOf(TabKind::Volume) : -1;
 }
 
-// Maps a semantic tab to the numeric id the drawing switches expect. Idle and
-// media views reuse some ids for different cards, hence the explicit view flag.
+// Drawing ids used by the dashboard painters (stable independent of context).
 int TabDrawId(TabKind kind, bool mediaView) {
+    (void)mediaView;
     switch (kind) {
-        case TabKind::Primary: return mediaView ? 0 : 3;
-        case TabKind::Calendar: return mediaView ? 1 : 0;
-        case TabKind::Weather: return mediaView ? 2 : 1;
-        case TabKind::Hardware: return mediaView ? 3 : 2;
-        case TabKind::FileTray: return 4;
-        case TabKind::Lyrics: return 5;
-        case TabKind::Bluetooth: return 6;
-        case TabKind::AirQuality: return 7;
-        case TabKind::Transfers: return 8;
-        case TabKind::Clipboard: return 9;
+        case TabKind::Primary: return 0;
+        case TabKind::Watch: return 3;
         case TabKind::Volume: return 10;
+        case TabKind::Hardware: return 2;
+        case TabKind::Bluetooth: return 6;
+        case TabKind::CalendarWeather: return 12;
         case TabKind::Timer: return 11;
+        case TabKind::FileTray: return 4;
+        case TabKind::Clipboard: return 9;
         default: return -1;
     }
 }
@@ -9970,20 +10028,21 @@ bool HandleTransfersClick(float x, float y) {
 // pushing past the first or last tab is ignored completely (no wrap, no bounce),
 // so a free-spinning wheel or touchpad inertia can never make the edge tabs twitch.
 void StepIdleTab(int direction) {
+    if (g_volumeSceneDragging.load(std::memory_order_relaxed) || g_scrubbing.load(std::memory_order_relaxed)) {
+        return;  // never steal a tab while the user is dragging a control
+    }
     const Settings settings = GetSettingsCopy();
     const TabPlan plan = CurrentTabPlan(settings);
-    const int count = std::max(1, static_cast<int>(plan.tabs.size()));
-    const int next = NormalizedTabIndex(settings) + direction;
-    if (next < 0 || next >= count) {
-        return;
-    }
+    const int count = static_cast<int>(plan.tabs.size());
+    if (count <= 1) return;
+    const int cur = NormalizedTabIndex(settings);
+    const int next = cur + direction;
+    if (next < 0 || next >= count) return;
     // An explicit arrow/wheel/swipe switch takes over from any temporary scene.
     g_transientSceneUntil.store(0.0, std::memory_order_relaxed);
     g_transientExpandedUntil.store(0.0, std::memory_order_relaxed);
-    g_idleTab = next;
     const TabKind kind = plan.tabs[static_cast<size_t>(next)];
-    if (DesiredUserSceneKind() != kind) PersistUserSceneKind(kind);
-    g_layoutDirty = true;
+    SelectSceneKind(kind, IsUserSceneKind(kind));
 }
 
 // ── Localization (#35) ───────────────────────────────────────────────────────
@@ -10377,7 +10436,7 @@ float VolumeSliderFractionAt(const MediaContentPoint& pt) {
         pt.y > VolumeLayout::kOutSliderY + VolumeLayout::kSliderHitHalf) {
         return -1.0f;
     }
-    if (pt.x < VolumeLayout::kOutSliderLeft - 6.0f || pt.x > VolumeLayout::kOutSliderRight + 6.0f) {
+    if (pt.x < VolumeLayout::kOutSliderLeft - 10.0f || pt.x > VolumeLayout::kOutSliderRight + 10.0f) {
         return -1.0f;
     }
     return Clamp((pt.x - VolumeLayout::kOutSliderLeft) /
@@ -11546,9 +11605,24 @@ void LoadSettings() {
     next.mediaPillClock = Wh_GetIntSetting(L"Modules.MediaPillClock") != 0;
     next.calendarShowTime = Wh_GetIntSetting(L"Modules.CalendarShowTime") != 0;
     {
-        // Missing key means enabled (existing configs keep the calendar tab).
-        const std::wstring calendarTabValue = GetStringSettingCopy(L"Modules.CalendarTab");
-        next.calendarTab = calendarTabValue.empty() ? true : calendarTabValue != L"0";
+        auto cfgBool = [](const std::wstring& value, bool fallback) {
+            if (value.empty()) return fallback;
+            return !(_wcsicmp(value.c_str(), L"0") == 0 || _wcsicmp(value.c_str(), L"false") == 0);
+        };
+        const std::wstring cwValue = GetStringSettingCopy(L"Modules.CalendarWeatherTab");
+        if (!cwValue.empty()) {
+            next.calendarWeatherTab = cfgBool(cwValue, true);
+        } else {
+            // Compatibility fallback for configs that predate migration.
+            const std::wstring legacyCal = GetStringSettingCopy(L"Modules.CalendarTab");
+            const std::wstring legacyWeather = GetStringSettingCopy(L"Modules.Weather");
+            next.calendarWeatherTab = cfgBool(legacyCal, true) || cfgBool(legacyWeather, false);
+        }
+        next.watchTab = cfgBool(GetStringSettingCopy(L"Modules.WatchTab"), true);
+        // Existing components read these fields for the calendar/weather view
+        // and weather fetching; the combined scene is their single source.
+        next.calendarTab = next.calendarWeatherTab;
+        next.weather = next.calendarWeatherTab;
     }
 
     // ── Localization (#35) ───────────────────────────────────────────────────
@@ -11652,7 +11726,7 @@ void LoadSettings() {
     g_pillOpacityOverride.store(localOpacity);
     next.pillOpacity = Clamp((localOpacity >= 0 ? localOpacity : settingOpacity) / 100.0f,
                              0.40f, 1.0f);
-    next.weather = Wh_GetIntSetting(L"Modules.Weather") != 0;
+    // next.weather follows the combined Calendar / Weather scene (set above).
     next.weatherCity = GetStringSettingWithFallback(L"Modules.WeatherCity", L"Weather.WeatherCity", L"CalendarWeather.WeatherCity");
     next.weatherFahrenheit = Wh_GetIntSetting(L"Modules.WeatherFahrenheit") != 0;
     {
@@ -11979,7 +12053,8 @@ void LoadSettings() {
     bool hotkeySettingChanged = false;
     bool backdropChanged = false;
     bool capsLockChanged = false;
-    bool clipTabOff = false;
+    bool clipTabDisabled = false;
+    bool clipTabEnabled = false;
     {
         std::lock_guard lock(g_settingsMutex);
         cityChanged = next.weatherCity != g_settings.weatherCity || next.weather != g_settings.weather ||
@@ -11998,12 +12073,13 @@ void LoadSettings() {
             next.songIdVk != g_settings.songIdVk ||
             next.micMuteModifiers != g_settings.micMuteModifiers ||
             next.micMuteVk != g_settings.micMuteVk;
+        clipTabDisabled = g_settings.clipboardTab && !next.clipboardTab;
+        clipTabEnabled = !g_settings.clipboardTab && next.clipboardTab;
         backdropChanged =
             next.backdropMaterial != g_settings.backdropMaterial ||
             std::fabs(next.backdropTint - g_settings.backdropTint) > 0.001f ||
             std::fabs(next.backdropFillAlpha - g_settings.backdropFillAlpha) > 0.001f ||
             next.alwaysOnTop != g_settings.alwaysOnTop;
-        clipTabOff = g_settings.clipboardTab && !next.clipboardTab;
         g_bannersEnabled.store(next.notificationBanners);
         g_respectDnd.store(next.notificationRespectDnD);
         g_showDndChanges.store(next.doNotDisturbIndicator);
@@ -12026,9 +12102,6 @@ void LoadSettings() {
     next.songRecognition = false;
     // Backdrop: keep user choice but only Blur/Acrylic/None are meaningful.
 
-    // Keep the active dashboard scene in sync with settings: disabling the
-    // selected module falls back to the nearest available tab right away.
-    g_idleTab.store(UserSceneIndex(next), std::memory_order_relaxed);
     g_settings = std::move(next);
         g_publishedSettings = std::make_shared<const Settings>(g_settings);
     }
@@ -12037,7 +12110,13 @@ void LoadSettings() {
         g_state.notification = NotificationSnapshot();
         g_pendingToasts.clear();
     }
-    if (clipTabOff) ClipHistoryClear();  // turning the Clipboard tab off deletes what it kept
+    // Turning the Clipboard scene off only hides it and stops capturing; history
+    // stays on disk so re-enabling the scene restores everything (V.1 contract).
+    if (clipTabDisabled) ClipHistoryUnload();
+    if (clipTabEnabled && g_clipHistoryReady.load(std::memory_order_relaxed)) {
+        ClipHistoryLoad();
+        if (g_historyWake) SetEvent(g_historyWake);  // resume midnight pruning after re-enable
+    }
     g_layoutDirty = true;
     if (cityChanged) {
         std::lock_guard lock(g_stateMutex);
@@ -19555,9 +19634,11 @@ void ApplyVolumeReading(float level, bool muted, bool canSurface) {
     const int percent = ClampInt(static_cast<int>(level * 100.0f + 0.5f), 0, 100);
 
     bool flyoutEnabled = false;
+    bool onVolumeScene = false;
     {
         std::lock_guard settingsLock(g_settingsMutex);
         flyoutEnabled = g_settings.volume;
+        onVolumeScene = g_settings.volume && SelectedSceneKind() == TabKind::Volume;
     }
 
     bool surfaced = false;
@@ -19569,7 +19650,8 @@ void ApplyVolumeReading(float level, bool muted, bool canSurface) {
         g_state.system.volumeMuted = muted;
         g_state.muted = muted;
 
-        if (canSurface && changed && flyoutEnabled) {
+        if (canSurface && changed && flyoutEnabled && !onVolumeScene &&
+            !g_volumeSceneDragging.load(std::memory_order_relaxed)) {
             surfaced = !g_state.volume.active;
             g_state.volume.active = true;
             g_state.volume.percent = percent;
@@ -24534,6 +24616,7 @@ struct MarqueeLayoutCache {
 // island; DrawIdleDashboard uses the per-slot widths to place the clock, divider
 // and weather reading inside it.
 struct IdleStripMetrics {
+    bool hasClock = false;
     float clockWidth = 0.0f;
     float weatherWidth = 0.0f;     // icon + gap + temperature (+ gap + AQI dot)
     float weatherIconWidth = 0.0f;
@@ -24919,6 +25002,7 @@ class Renderer {
     bool Render(const SharedState& state, const Settings& settings, const Activity& primary,
                 const std::optional<Activity>& secondary, float width, float height,
                 float nudge, bool hover, bool pinned, double now) {
+        g_mediaPlanContext.store(primary.kind == IslandKind::Media, std::memory_order_relaxed);
         EnsureTextFormats(settings.sizeScale, settings.fontFamily, settings.textScale);
 
         width = std::max(width, 0.0f);
@@ -25241,12 +25325,15 @@ class Renderer {
 
         SYSTEMTIME local = {};
         GetLocalTime(&local);
-        const std::wstring clock = FormatIslandTime(local, settings.clockFollowSystem,
-                                                    settings.use24HourClock, settings.showSeconds);
-        metrics.clockWidth =
-            MeasureTextWidthCached(WidestDigitForm(clock), fmt, idleClockWidthCache_);
+        metrics.hasClock = settings.watchTab;
+        if (metrics.hasClock) {
+            const std::wstring clock = FormatIslandTime(local, settings.clockFollowSystem,
+                                                        settings.use24HourClock, settings.showSeconds);
+            metrics.clockWidth =
+                MeasureTextWidthCached(WidestDigitForm(clock), fmt, idleClockWidthCache_);
+        }
 
-        metrics.hasWeather = settings.weather;
+        metrics.hasWeather = settings.calendarWeatherTab;
         if (metrics.hasWeather) {
             // Mirrors the label DrawIdleDashboard builds, including the no-data
             // placeholder, so the reserved slot matches what gets drawn.
@@ -25288,10 +25375,13 @@ class Renderer {
             (state.system.cameraActive && settings.privacyDots && settings.privacyDotsCam) ||
             MicMutedDotVisible(state, settings);
 
-        float total = IdleStripLayout::kPadX * 2.0f + metrics.clockWidth;
+        float total = IdleStripLayout::kPadX * 2.0f;
+        if (metrics.hasClock) total += metrics.clockWidth;
         if (metrics.hasWeather) {
-            total += IdleStripLayout::kSlotGap * 2.0f + IdleStripLayout::kDividerWidth +
-                     metrics.weatherWidth;
+            if (metrics.hasClock) {
+                total += IdleStripLayout::kSlotGap * 2.0f + IdleStripLayout::kDividerWidth;
+            }
+            total += metrics.weatherWidth;
         }
         if (metrics.hasPrivacy) {
             total += IdleStripLayout::kPrivacyReserve;
@@ -27113,6 +27203,25 @@ class Renderer {
         g_weatherHeroHit = hits.hero;
         textBrush_->SetOpacity(0.96f);
         mutedBrush_->SetOpacity(0.75f);
+    }
+
+    // The merged Calendar / Weather scene keeps both full dashboards: the
+    // weather page (with its Sky/Now internal page) and the full month calendar.
+    // Clicking the card switches between them.
+    void DrawCalendarWeatherScene(const SharedState& state, D2D1_RECT_F rect, const Settings& settings,
+                                  double now, float scale, SYSTEMTIME& local) {
+        if (g_calendarWeatherPage == 0) {
+            bool hasWeather = state.weather.hasData && (now - state.weather.lastUpdated < 3600.0);
+            std::wstring wIcon = L"🌡️";
+            std::wstring wText = Loc(L"Loading...");
+            if (hasWeather) {
+                wText = state.weather.weatherDesc;
+                GetWeatherIconAndText(state.weather.weatherCode, wIcon, wText);
+            }
+            DrawWeatherDashboard(state, rect, settings, now, scale, hasWeather, wIcon, wText);
+        } else {
+            DrawCalendarDashboard(state, rect, settings, now, scale, local);
+        }
     }
 
     SkyUI::AqiView BuildAqiView(const SharedState& state, const Settings& settings, double now) {
@@ -30020,11 +30129,15 @@ class Renderer {
             const float innerRight =
                 rect.right - IdleStripLayout::kPadX * scale - privacyReserve;
 
-            float blockWidth = idleMetrics.clockWidth;
+            const bool showClock = settings.watchTab;
+            float blockWidth = 0.0f;
+            if (showClock) blockWidth += idleMetrics.clockWidth;
             if (idleMetrics.hasWeather) {
-                blockWidth += (IdleStripLayout::kSlotGap * 2.0f +
-                               IdleStripLayout::kDividerWidth) * scale +
-                              idleMetrics.weatherWidth;
+                if (showClock) {
+                    blockWidth += (IdleStripLayout::kSlotGap * 2.0f +
+                                   IdleStripLayout::kDividerWidth) * scale;
+                }
+                blockWidth += idleMetrics.weatherWidth;
             }
 
             // Centre the block in whatever room the pill currently has. Mid-spring
@@ -30037,28 +30150,31 @@ class Renderer {
             // widest-digit form, so the live string is centred inside a box it is
             // guaranteed to fit rather than drifting as the digits change.
             textBrush_->SetOpacity(0.96f);
-            const D2D1_RECT_F timeRect =
-                D2D1::RectF(slotX, rect.top, slotX + idleMetrics.clockWidth, rect.bottom);
-            target_->DrawTextW(timeBuf, static_cast<UINT32>(wcslen(timeBuf)), idleFmt,
-                               timeRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
-            slotX += idleMetrics.clockWidth;
+            if (showClock) {
+                const D2D1_RECT_F timeRect =
+                    D2D1::RectF(slotX, rect.top, slotX + idleMetrics.clockWidth, rect.bottom);
+                target_->DrawTextW(timeBuf, static_cast<UINT32>(wcslen(timeBuf)), idleFmt,
+                                   timeRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
+                slotX += idleMetrics.clockWidth;
+            }
 
             if (idleMetrics.hasWeather) {
-                slotX += IdleStripLayout::kSlotGap * scale;
-
-                ComPtr<ID2D1SolidColorBrush> divider;
-                target_->CreateSolidColorBrush(
-                    WithAlpha(material_.hairline, material_.hairline.a * settingsOpacity_),
-                    &divider);
-                if (divider) {
-                    const float divW = IdleStripLayout::kDividerWidth * scale;
-                    const float divTop = rect.top + IdleStripLayout::kDividerInsetY * scale;
-                    const float divBottom = rect.bottom - IdleStripLayout::kDividerInsetY * scale;
-                    target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(slotX, divTop, slotX + divW, divBottom),
-                                          divW * 0.5f, divW * 0.5f), divider.Get());
+                if (showClock) {
+                    slotX += IdleStripLayout::kSlotGap * scale;
+                    ComPtr<ID2D1SolidColorBrush> divider;
+                    target_->CreateSolidColorBrush(
+                        WithAlpha(material_.hairline, material_.hairline.a * settingsOpacity_),
+                        &divider);
+                    if (divider) {
+                        const float divW = IdleStripLayout::kDividerWidth * scale;
+                        const float divTop = rect.top + IdleStripLayout::kDividerInsetY * scale;
+                        const float divBottom = rect.bottom - IdleStripLayout::kDividerInsetY * scale;
+                        target_->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF(slotX, divTop, slotX + divW, divBottom),
+                                              divW * 0.5f, divW * 0.5f), divider.Get());
+                    }
+                    slotX += (IdleStripLayout::kDividerWidth + IdleStripLayout::kSlotGap) * scale;
                 }
-                slotX += (IdleStripLayout::kDividerWidth + IdleStripLayout::kSlotGap) * scale;
 
                 if (idleMetrics.transfer) {
                     DrawTransferPill(state, settings, idleMetrics, slotX, rect, idleFmt, now, scale);
@@ -30129,16 +30245,13 @@ class Renderer {
 
             DrawTabTransition(1, tabIdx, activeTabs, fullRect, now, [&](int activeTabId) {
                 if (activeTabId == 3) DrawTimeDashboard(state, fullRect, settings, now, scale, local);
-                else if (activeTabId == 0) DrawCalendarDashboard(state, fullRect, settings, now, scale, local);
-                else if (activeTabId == 1) DrawWeatherDashboard(state, fullRect, settings, now, scale, hasWeather, wIcon, wText);
+                else if (activeTabId == 12) DrawCalendarWeatherScene(state, fullRect, settings, now, scale, local);
                 else if (activeTabId == 2) DrawHardwareMonitorDashboard(state, fullRect, settings, scale);
                 else if (activeTabId == 4) DrawFileTrayDashboard(state, fullRect, settings, scale);
                 else if (activeTabId == 9) DrawClipboardDashboard(state, fullRect, scale);
                 else if (activeTabId == 6) DrawBluetoothDashboard(state, fullRect, settings, scale);
                 else if (activeTabId == 10) DrawVolumeDashboard(fullRect, settings, scale);
                 else if (activeTabId == 11) DrawTimerDashboard(state, fullRect, settings, scale);
-                else if (activeTabId == 7) DrawAirQualityDashboard(state, fullRect, settings, now, scale);
-                else if (activeTabId == 8) DrawTransfersDashboard(state, fullRect, settings, now, scale);
             });
 
             DrawTabPagination(fullRect, maxTabs);
@@ -30149,9 +30262,12 @@ class Renderer {
         }
 
         if (expandedAlpha <= 0.01f && !g_trayDragOver.load(std::memory_order_relaxed)) {
-            // Hover leave collapses back to the user's chosen scene, not to tab 0
-            // and not to an automatic scene (transfers/clipboard/...).
-            g_idleTab = UserSceneIndex(settings);
+            // Hover leave collapses back to the user's chosen scene, not to an
+            // automatically opened scene (Files drop, transient preview, ...).
+            const TabKind userKind = DesiredUserSceneKind();
+            if (SelectedSceneKind() == TabKind::Primary || SelectedSceneKind() != userKind) {
+                SelectSceneKind(userKind, false);
+            }
             ResetTabTransition();
         }
 
@@ -30768,18 +30884,15 @@ class Renderer {
                                                     fullIslandRect.right, fullIslandRect.bottom),
                                         settings, now);
                 }
-            } else if (activeTabId == 1) {
-                SYSTEMTIME local = {}; GetLocalTime(&local);
-                DrawCalendarDashboard(state, rect, settings, now, 1.0f, local);
-            } else if (activeTabId == 2) {
-                bool hasWeather = state.weather.hasData && (now - state.weather.lastUpdated < 3600.0);
-                std::wstring wIcon = L"🌡️"; std::wstring wText = Loc(L"Loading...");
-                if (hasWeather) {
-                    wText = state.weather.weatherDesc;
-                    GetWeatherIconAndText(state.weather.weatherCode, wIcon, wText);
-                }
-                DrawWeatherDashboard(state, rect, settings, now, 1.0f, hasWeather, wIcon, wText);
             } else if (activeTabId == 3) {
+                SYSTEMTIME local = {};
+                GetLocalTime(&local);
+                DrawTimeDashboard(state, rect, settings, now, 1.0f, local);
+            } else if (activeTabId == 12) {
+                SYSTEMTIME local = {};
+                GetLocalTime(&local);
+                DrawCalendarWeatherScene(state, rect, settings, now, 1.0f, local);
+            } else if (activeTabId == 2) {
                 DrawHardwareMonitorDashboard(state, rect, settings, 1.0f);
             } else if (activeTabId == 4) {
                 DrawFileTrayDashboard(state, rect, settings, 1.0f);
@@ -30791,10 +30904,6 @@ class Renderer {
                 DrawVolumeDashboard(rect, settings, 1.0f);
             } else if (activeTabId == 11) {
                 DrawTimerDashboard(state, rect, settings, 1.0f);
-            } else if (activeTabId == 7) {
-                DrawAirQualityDashboard(state, rect, settings, now, 1.0f);
-            } else if (activeTabId == 8) {
-                DrawTransfersDashboard(state, rect, settings, now, 1.0f);
             } else if (activeTabId == 5) {
                 // Laid out at the final expanded size and pinned to the top, so growing
                 // the island only reveals the lyrics instead of sliding them around.
@@ -30818,8 +30927,12 @@ class Renderer {
 
         // Collapsed UI
         if (collapsedAlpha > 0.01f && mask && layer && !g_trayDragOver.load(std::memory_order_relaxed)) {
-            // Returning from the collapsed pill opens the user's chosen scene.
-            g_idleTab = UserSceneIndex(settings);
+            // Returning from the collapsed pill opens the user's chosen scene;
+            // Media Control stays selected while it is the automatic primary view.
+            const TabKind userKind = DesiredUserSceneKind();
+            if (SelectedSceneKind() != TabKind::Primary && SelectedSceneKind() != userKind) {
+                SelectSceneKind(userKind, false);
+            }
             ResetTabTransition();
             target_->PushLayer(D2D1::LayerParameters(rect, mask.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), collapsedAlpha, nullptr, D2D1_LAYER_OPTIONS_NONE), layer);;
 
@@ -35966,6 +36079,15 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
         activities.push_back(IslandKind::Media);
     }
 
+    if (g_volumeSceneDragging.load(std::memory_order_relaxed) ||
+        g_scrubbing.load(std::memory_order_relaxed)) {
+        // An active slider drag must keep its surface stable: no transient pill
+        // (volume OSD, clipboard, notification, timer, ...) may replace it.
+        activities.erase(std::remove_if(activities.begin(), activities.end(), [](IslandKind kind) {
+            return kind != IslandKind::Idle && kind != IslandKind::Media;
+        }), activities.end());
+    }
+
     if (activities.empty()) {
         activities.push_back(IslandKind::Idle);
     }
@@ -37113,9 +37235,8 @@ bool ReadClipboardFilePaths(HWND hwnd, std::vector<std::wstring>* out) {
 }
 
 void FinishFileTrayAddUi() {
-    const int tab = FileTrayTabIndex(GetSettingsCopy());
-    if (tab >= 0) {
-        g_idleTab = tab;
+    if (FileTrayTabIndex(GetSettingsCopy()) >= 0) {
+        SelectSceneKind(TabKind::FileTray, false);
     }
     g_clickExpanded = true;
     g_layoutDirty = true;
@@ -37751,7 +37872,8 @@ void Save() {
     const std::wstring dir = Dir();
     if (dir.empty()) return;
     const std::wstring file = dir + L"\\history.bin";
-    if (!on || items.empty()) {
+    if (!on) return;  // scene disabled: keep saved history on disk
+    if (items.empty()) {
         DeleteFileW(file.c_str());
         return;
     }
@@ -37839,10 +37961,7 @@ uint64_t HashPixels(const std::vector<uint8_t>& bgra, UINT w, UINT h) {
 std::atomic<uint64_t> g_historyRevision{0};
 void ClipHistoryLoad() {
     using namespace ClipHistory;
-    if (!GetSettingsCopy().clipboardTab) {
-        ClipHistoryClear();
-        return;
-    }
+    if (!GetSettingsCopy().clipboardTab) return;  // keep history for when the scene is re-enabled
     const std::wstring dir = Dir();
     if (dir.empty()) return;
     std::vector<ClipCore::ClipItem> items;
@@ -37909,9 +38028,17 @@ void ClipHistoryLoad() {
     SweepFolder(keep);
     {
         std::lock_guard lock(g_stateMutex);
-        for (const ClipRow& r : rows) g_nextId = std::max(g_nextId, r.item.id + 1);
-        // Anything copied since startup is newer than what was saved.
-        g_clipRows.insert(g_clipRows.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+        // Anything copied since startup is newer than what was saved. Reloading
+        // the same history (scene re-enable / repeated settings reload) must not
+        // duplicate entries: skip ids that are already in memory.
+        for (ClipRow& r : rows) {
+            const uint64_t id = r.item.id;
+            const bool exists = std::any_of(g_clipRows.begin(), g_clipRows.end(),
+                [id](const ClipRow& existing) { return existing.item.id == id; });
+            if (exists) continue;
+            g_nextId = std::max(g_nextId, id + 1);
+            g_clipRows.push_back(std::move(r));
+        }
         PublishLocked();
     }
     Save();  // drops yesterday's from the file too
@@ -37933,6 +38060,18 @@ void ClipHistoryClear() {
     SweepFolder({});
     RemoveDirectoryW((dir + L"\\thumbs").c_str());
     RemoveDirectoryW(dir.c_str());
+}
+
+// Turning the Clipboard scene off hides its data but keeps history.bin and the
+// stored pictures on disk so re-enabling restores everything.
+void ClipHistoryUnload() {
+    using namespace ClipHistory;
+    ++g_historyRevision;
+    {
+        std::lock_guard lock(g_stateMutex);
+        g_clipRows.clear();
+        PublishLocked();
+    }
 }
 
 // Worker thread. Recheck sequence and privacy before accepting data across clipboard reopens.
@@ -38271,7 +38410,7 @@ class TrayDropTarget final : public IDropTarget {
         if (accept_) {
             tab_ = FileTrayTabIndex(GetSettingsCopy());
             if (tab_ >= 0) {
-                g_idleTab = tab_;
+                SelectSceneKind(TabKind::FileTray, false);
             }
             g_trayDragOver = true;
             g_clickExpanded = true;
@@ -38286,7 +38425,7 @@ class TrayDropTarget final : public IDropTarget {
 
     STDMETHODIMP DragOver(DWORD, POINTL pt, DWORD* effect) override {
         if (accept_ && tab_ >= 0) {
-            g_idleTab = tab_;  // stay on the tray while the island expands
+            SelectSceneKind(TabKind::FileTray, false);  // stay on Files while the island expands
         }
         if (accept_) {
         }
@@ -38324,9 +38463,8 @@ class TrayDropTarget final : public IDropTarget {
                 AddTextToFileTray(text);
                 SaveFileTray();
             }
-            const int tab = FileTrayTabIndex(GetSettingsCopy());
-            if (tab >= 0) {
-                g_idleTab = tab;
+            if (FileTrayTabIndex(GetSettingsCopy()) >= 0) {
+                SelectSceneKind(TabKind::FileTray, false);
             }
             g_clickExpanded = true;
             g_layoutDirty = true;
@@ -39265,6 +39403,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (volFrac >= 0.0f) {
                         g_volumeSceneDragging = true;
                         g_lastVolumeSceneApply = 0.0;
+                        s_touchStartTime = 0;  // slider interaction is never a tab swipe
+                        {
+                            std::lock_guard lock(g_stateMutex);
+                            g_state.volume.active = false;  // keep the Volume scene, do not swap to the OSD pill
+                        }
                         AudioScene::SetMasterPercent(static_cast<int>(volFrac * 100.0f + 0.5f));
                         SetCapture(hwnd);
                         g_layoutDirty = true;
@@ -39272,13 +39415,17 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                     const int btn = VolumeButtonAt(vp);
                     if (btn >= 0) {
+                        {
+                            std::lock_guard lock(g_stateMutex);
+                            g_state.volume.active = false;
+                        }
+                        s_touchStartTime = 0;
                         if (btn == 0) {
                             AudioScene::ToggleMute();
                         } else if (btn == 1) {
                             AudioScene::CycleDefaultDevice(eRender);
                         }
                         g_layoutDirty = true;
-                        TriggerNudge();
                         return 0;
                     }
                 }
@@ -39547,6 +39694,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (reinterpret_cast<HWND>(lParam) != hwnd) {
                 s_clipPressActive = false;
                 s_clipPressPaths.clear();
+                if (g_volumeSceneDragging.exchange(false)) {
+                    g_layoutDirty = true;
+                }
                 if (g_scrubbing.exchange(false)) {
                     g_layoutDirty = true;
                 }
@@ -39738,15 +39888,23 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
                 const MediaContentPoint cp = MediaContentFromClient(xPos, yPos);
 
-                // Weather card: the Sky / Now chip, or the picture, switches between its two pages.
-                // (Only while the weather card was just drawn: the tab index differs between the idle and media views.)
-                if (settings.weather && NowSeconds() - g_weatherTabSeenAt.load(std::memory_order_relaxed) < 0.3 &&
-                    g_weatherTabSettled && cp.valid) {
+                // Combined Calendar / Weather scene: Sky/Now chips switch the weather
+                // page as before; a click elsewhere on the card switches between the
+                // weather and calendar pages.
+                if (CurrentDashboardKind(settings) == TabKind::CalendarWeather && cp.valid) {
                     const auto inRect = [&](const D2D1_RECT_F& r) {
                         return r.right > r.left && cp.x >= r.left && cp.x <= r.right && cp.y >= r.top && cp.y <= r.bottom;
                     };
-                    if (inRect(g_weatherChipHit) || inRect(g_weatherHeroHit)) {
+                    if (g_calendarWeatherPage == 0 && settings.weather &&
+                        NowSeconds() - g_weatherTabSeenAt.load(std::memory_order_relaxed) < 0.3 &&
+                        g_weatherTabSettled &&
+                        (inRect(g_weatherChipHit) || inRect(g_weatherHeroHit))) {
                         g_weatherSkyPage = !g_weatherSkyPage;
+                        g_layoutDirty = true;
+                        return 0;
+                    }
+                    if (cp.x >= 0.0f && cp.y >= 0.0f && cp.x <= cp.width && cp.y <= cp.height) {
+                        g_calendarWeatherPage = g_calendarWeatherPage == 0 ? 1 : 0;
                         g_layoutDirty = true;
                         return 0;
                     }
@@ -39999,6 +40157,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_MOUSEWHEEL: {
+            if (g_volumeSceneDragging.load(std::memory_order_relaxed) ||
+                g_scrubbing.load(std::memory_order_relaxed)) {
+                return 0;  // an active slider drag owns the pointer; never switch scenes
+            }
             // Delta is accumulated rather than dropped inside a debounce window, so
             // every notch counts and touchpads (many small deltas) work properly.
             // The spring is interruptible, so a step never has to wait for the
@@ -40274,6 +40436,7 @@ DWORD WINAPI RenderThreadProc(void*) {
     // Restore the File Tray from disk. Done here because the shell icons need the
     // COM apartment this thread already initialised.
     LoadFileTray();
+    g_clipHistoryReady.store(true, std::memory_order_relaxed);
     ClipHistoryLoad();
     g_historyWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_privacyWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -40323,7 +40486,8 @@ DWORD WINAPI RenderThreadProc(void*) {
     SpringValue nudgeSpring;
     SpringValue volumeBarSpring;
     const auto initial = CurrentSettings();
-    g_idleTab.store(UserSceneIndex(*initial), std::memory_order_relaxed);
+    g_selectedSceneKind.store(static_cast<int>(TabKind::Watch), std::memory_order_relaxed);
+    g_userSceneKind.store(static_cast<int>(TabKind::Watch), std::memory_order_relaxed);
     widthSpring.Reset((initial->autoHideIdleSeconds == -1 ? 0.0f : 120.0f) * initial->sizeScale);
     heightSpring.Reset((initial->autoHideIdleSeconds == -1 ? 0.0f : 36.0f) * initial->sizeScale);
     nudgeSpring.Reset(0.0f);
@@ -40436,7 +40600,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             // left off before hiding.
             wasManuallyHidden = false;
             justUnhidden = true;
-            g_idleTab.store(UserSceneIndex(*frameSettings), std::memory_order_relaxed);
+            if (!g_mediaPlanContext.load(std::memory_order_relaxed)) SelectSceneKind(DesiredUserSceneKind(), false);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             lastInteractionTime = NowSeconds();
             g_layoutDirty = true;
@@ -40452,7 +40616,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             // or immediately re-collapse and re-park.
             wasAutoHiddenParked = false;
             justUnhidden = true;
-            g_idleTab.store(UserSceneIndex(*frameSettings), std::memory_order_relaxed);
+            if (!g_mediaPlanContext.load(std::memory_order_relaxed)) SelectSceneKind(DesiredUserSceneKind(), false);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             lastInteractionTime = NowSeconds();
             g_layoutDirty = true;
@@ -40562,6 +40726,22 @@ DWORD WINAPI RenderThreadProc(void*) {
             CloseLookupPanel(hwnd);
         }
 
+        const bool mediaAvailableNow = frameSettings->media && snapshot.media.available &&
+                                       !MediaExpandBlocked(snapshot.media);
+        g_mediaPlanContext.store(mediaAvailableNow, std::memory_order_relaxed);
+        {
+            static bool s_prevMediaAvailable = false;
+            if (mediaAvailableNow && !s_prevMediaAvailable) {
+                // A media session appeared: bring Media Control to the front.
+                g_transientSceneUntil.store(0.0, std::memory_order_relaxed);
+                SelectSceneKind(TabKind::Primary, false);
+                g_clickExpanded = false;
+            } else if (!mediaAvailableNow && s_prevMediaAvailable) {
+                // The media session ended: Watch is the default idle scene.
+                SelectSceneKind(TabKind::Watch, true);
+            }
+            s_prevMediaAvailable = mediaAvailableNow;
+        }
         const std::vector<IslandKind> kinds = ChooseActivities(snapshot, *frameSettings, now);
         g_lyricsTabAvailable.store(
             frameSettings->lyrics && frameSettings->media && snapshot.media.available,
@@ -40625,6 +40805,12 @@ DWORD WINAPI RenderThreadProc(void*) {
             hover = PtInRect(&dockRect, cursor) != FALSE;
         }
 
+        // While a slider is being dragged, pointer capture owns the interaction:
+        // keep the island expanded even if the cursor leaves the pill rect.
+        if (g_volumeSceneDragging.load(std::memory_order_relaxed) ||
+            g_scrubbing.load(std::memory_order_relaxed)) {
+            hover = true;
+        }
         // A file drag hovering over the island counts as hover, so it expands onto
         // the File Tray even with "Expand on hover" turned off.
         if (g_trayDragOver.load(std::memory_order_relaxed)) {
@@ -41183,7 +41369,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         static double previewStart = -10.0, nextClockFrame = 0.0;
         const bool showReaction = !stripActive && !isHidden && !isFullscreen &&
             primary.kind == IslandKind::Idle &&
-            (pinned || isHoverExpanded) && NormalizedTabIndex(*frameSettings) == 0 &&
+            (pinned || isHoverExpanded) && CurrentDashboardKind(*frameSettings) == TabKind::Watch &&
             g_clockMotion.load() && !g_skyPaused.load() && !TransferReducedMotion();
         ClockReaction reaction;
         if (showReaction) {
@@ -42270,6 +42456,8 @@ static void SeedDefaults() {
     set(L"Modules.BluetoothLowBattery", L"1");
     set(L"Modules.Weather", L"1");
     set(L"Modules.Volume", L"1");
+    if (g_firstRun) set(L"Modules.WatchTab", L"1");
+    if (g_firstRun) set(L"Modules.CalendarWeatherTab", L"1");
     set(L"Modules.CalendarShowTime", L"1");
     set(L"Modules.CalendarTab", L"1");
     // DeskPulse 1.1 modules and their per-module settings.
@@ -42281,6 +42469,8 @@ static void SeedDefaults() {
     set(L"Modules.PomodoroLongBreakMinutes", L"15");
     set(L"Modules.TimerProfile", L"pomodoro");
     set(L"Modules.ClipboardTab", L"1");
+    if (g_firstRun) set(L"Modules.FileTrayModule", L"1");
+    if (g_firstRun) set(L"Modules.TabOrder", L"watch,volume,hardware,bluetooth,calendarweather,timer,files,clipboard");
     set(L"Modules.ClipboardSaveImages", L"1");
     set(L"Modules.ClipboardMaxItems", L"20");
     set(L"Modules.BtThresholdWarn", L"30");
@@ -42317,6 +42507,74 @@ static void SeedDefaults() {
         for (auto k : offKeys) { if (!has(k)) WhCompat::SetString(k, L"0"); }
         WhCompat::Save();
     }
+}
+
+static std::wstring ConfigPreV1BackupPath() {
+    return WhCompat::ConfigPath() + L".pre-v1.backup";
+}
+
+// Copies the untouched pre-V.1 config once, before SeedDefaults or migration
+// changes anything. Returns false if an existing file could not be backed up.
+static bool EnsurePreV1ConfigBackup() {
+    const std::wstring cfg = WhCompat::ConfigPath();
+    if (cfg.empty() || GetFileAttributesW(cfg.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+    const std::wstring backup = ConfigPreV1BackupPath();
+    if (GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    return CopyFileW(cfg.c_str(), backup.c_str(), TRUE) != FALSE;
+}
+
+static bool RestorePreV1ConfigBackup() {
+    const std::wstring cfg = WhCompat::ConfigPath();
+    const std::wstring backup = ConfigPreV1BackupPath();
+    if (GetFileAttributesW(backup.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    if (!CopyFileW(backup.c_str(), cfg.c_str(), FALSE)) return false;
+    WhCompat::Load();
+    return true;
+}
+
+// V.1 migration: adds Watch, merges Calendar and Weather into one scene toggle
+// and rewrites Modules.TabOrder into the 8 canonical scene tokens. Existing
+// values for colours, layout, modules, timer, Files and Clipboard are untouched.
+static void RunV1ConfigMigration(bool firstRun) {
+    if (!WhCompat::GetString(L"DeskPulse.V1Migration").empty()) return;
+    auto parseBool = [](const std::wstring& value, bool fallback) {
+        if (value.empty()) return fallback;
+        return !(_wcsicmp(value.c_str(), L"0") == 0 || _wcsicmp(value.c_str(), L"false") == 0);
+    };
+    const std::wstring legacyCal = WhCompat::GetString(L"Modules.CalendarTab");
+    const std::wstring legacyWeather = WhCompat::GetString(L"Modules.Weather");
+    const bool legacyCombined = parseBool(legacyCal, true) || parseBool(legacyWeather, false);
+    const std::wstring oldOrderRaw = WhCompat::GetString(L"Modules.TabOrder");
+    const std::vector<TabKind> order = ParseTabOrder(oldOrderRaw);
+    const std::wstring oldScene = WhCompat::GetString(L"Scene.Last");
+    {
+        std::lock_guard lock(WhCompat::Mutex());
+        auto& store = WhCompat::Store();
+        if (store[L"Modules.WatchTab"].empty()) store[L"Modules.WatchTab"] = L"1";
+        if (store[L"Modules.CalendarWeatherTab"].empty()) {
+            store[L"Modules.CalendarWeatherTab"] = (firstRun || legacyCombined) ? L"1" : L"0";
+        }
+        store[L"Modules.TabOrder"] = TabOrderToString(order);
+        if (!oldScene.empty()) {
+            const TabKind last = ParseTabKindToken(oldScene);
+            if (IsUserSceneKind(last)) {
+                store[L"Scene.Last"] = TabKindStableId(last);
+            } else if (last == TabKind::Primary) {
+                store[L"Scene.Last"] = L"watch";
+            } else {
+                store[L"Scene.Last"] = L"watch";
+            }
+        }
+        store[L"DeskPulse.V1Migration"] = L"1";
+    }
+    const bool ok = WhCompat::Save();
+    if (!ok) {
+        Wh_Log(L"V.1 config migration: save failed, restoring backup");
+        if (!firstRun) RestorePreV1ConfigBackup();
+        return;
+    }
+    Wh_Log(L"V.1 config migration complete (firstRun=%d legacyCombined=%d order=%ls)",
+           firstRun ? 1 : 0, legacyCombined ? 1 : 0, TabOrderToString(order).c_str());
 }
 
 static HWND FindOverlay() { return FindWindowW(kOverlayClass, nullptr); }
@@ -42527,12 +42785,21 @@ static void Run() {
     g_firstRun = (GetFileAttributesW(cfg.c_str()) == INVALID_FILE_ATTRIBUTES);
     WhCompat::ConfigPath() = cfg;
     WhCompat::Load();
+    const bool needsV1Migration = WhCompat::GetString(L"DeskPulse.V1Migration").empty();
+    bool preV1BackupOk = true;
+    if (!g_firstRun && needsV1Migration) {
+        preV1BackupOk = EnsurePreV1ConfigBackup();
+        if (!preV1BackupOk) Wh_Log(L"V.1 config migration: cannot create backup, migration skipped");
+    }
     SeedDefaults();
     if (g_firstRun) {
+        RunV1ConfigMigration(true);
         // Portable first run does not register autostart by itself. The setup
         // records an explicit choice (Run value + AutostartChoice marker);
         // afterwards the tray/settings toggle is authoritative.
         WhCompat::Save();
+    } else if (preV1BackupOk && needsV1Migration) {
+        RunV1ConfigMigration(false);
     }
 
     // Portable EXE moved since autostart was enabled: the Run value points to
