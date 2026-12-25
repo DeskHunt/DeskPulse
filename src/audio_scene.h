@@ -40,6 +40,7 @@ struct State {
     int outputIndex = -1;
     int inputIndex = -1;
     int outputFormFactor = -1;          // EndpointFormFactor of the default output (3 headphones, 1 speakers, ...)
+    bool fxSoundActive = false;         // FxSound is running and routes the render output
 };
 
 inline std::mutex g_mutex;
@@ -85,6 +86,303 @@ inline bool IsVirtualDevice(const std::wstring& id, const std::wstring& name) {
     return ContainsCI(id, L"Null") || ContainsCI(name, L"Null");
 }
 
+inline bool IsFxSoundEndpoint(const DeviceInfo& d) {
+    return ContainsCI(d.id, L"FxSound") || ContainsCI(d.name, L"FxSound");
+}
+
+// ---- FxSound output switching -------------------------------------------
+// FxSound is a virtual mixer: while it runs it owns the Windows default render
+// endpoint and immediately takes it back if another endpoint is selected.
+// Never suspend or terminate FxSound: doing that freezes the app, stops its
+// global output hotkey (Ctrl+Shift+W on Ulanzi/Wanze D200X) and can leave the
+// process suspended if DeskPulse exits abruptly.
+// A running FxSound accepts its documented command line (--status / --output)
+// through the already-running instance, so DeskPulse can move the real output
+// device while FxSound stays alive and responsive.
+struct FxSoundStatus {
+    bool valid = false;
+    std::wstring selectedOutput;
+    std::vector<std::wstring> outputDevices;
+};
+
+inline std::mutex g_fxStatusMutex;
+inline FxSoundStatus g_fxStatus;
+
+inline int JsonHexDigit(wchar_t c) {
+    if (c >= L'0' && c <= L'9') return static_cast<int>(c - L'0');
+    if (c >= L'a' && c <= L'f') return static_cast<int>(c - L'a' + 10);
+    if (c >= L'A' && c <= L'F') return static_cast<int>(c - L'A' + 10);
+    return -1;
+}
+
+inline bool ParseJsonStringAt(const std::wstring& text, size_t quote, std::wstring* out, size_t* end) {
+    if (quote >= text.size() || text[quote] != L'"' || !out) return false;
+    std::wstring s;
+    size_t i = quote + 1;
+    while (i < text.size()) {
+        wchar_t c = text[i++];
+        if (c == L'"') {
+            *out = std::move(s);
+            if (end) *end = i;
+            return true;
+        }
+        if (c != L'\\') {
+            s.push_back(c);
+            continue;
+        }
+        if (i >= text.size()) return false;
+        const wchar_t esc = text[i++];
+        switch (esc) {
+            case L'"': s.push_back(L'"'); break;
+            case L'\\': s.push_back(L'\\'); break;
+            case L'/': s.push_back(L'/'); break;
+            case L'b': s.push_back(L'\b'); break;
+            case L'f': s.push_back(L'\f'); break;
+            case L'n': s.push_back(L'\n'); break;
+            case L'r': s.push_back(L'\r'); break;
+            case L't': s.push_back(L'\t'); break;
+            case L'u': {
+                if (i + 4 > text.size()) return false;
+                unsigned cp = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int h = JsonHexDigit(text[i++]);
+                    if (h < 0) return false;
+                    cp = (cp << 4) | static_cast<unsigned>(h);
+                }
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= text.size() &&
+                    text[i] == L'\\' && text[i + 1] == L'u') {
+                    unsigned lo = 0;
+                    bool ok = true;
+                    for (int k = 0; k < 4; ++k) {
+                        const int h = JsonHexDigit(text[i + 2 + k]);
+                        if (h < 0) { ok = false; break; }
+                        lo = (lo << 4) | static_cast<unsigned>(h);
+                    }
+                    if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        i += 6;
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                }
+                if (cp <= 0x10FFFF) {
+                    if (cp <= 0xFFFF) {
+                        s.push_back(static_cast<wchar_t>(cp));
+                    } else {
+                        cp -= 0x10000;
+                        s.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
+                        s.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
+                    }
+                }
+                break;
+            }
+            default: return false;
+        }
+    }
+    return false;
+}
+
+inline bool FindJsonStringValue(const std::wstring& text, const wchar_t* key, std::wstring* value) {
+    const std::wstring needle = std::wstring(L"\"") + key + L"\"";
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::wstring::npos) {
+        size_t i = pos + needle.size();
+        while (i < text.size() && (text[i] == L' ' || text[i] == L'\t' || text[i] == L'\r' || text[i] == L'\n')) ++i;
+        if (i < text.size() && text[i] == L':') {
+            ++i;
+            while (i < text.size() && (text[i] == L' ' || text[i] == L'\t' || text[i] == L'\r' || text[i] == L'\n')) ++i;
+            std::wstring v;
+            return ParseJsonStringAt(text, i, &v, nullptr) && ((*value = std::move(v)), true);
+        }
+        pos += needle.size();
+    }
+    return false;
+}
+
+inline bool FindJsonStringArray(const std::wstring& text, const wchar_t* key, std::vector<std::wstring>* values) {
+    if (!values) return false;
+    values->clear();
+    const std::wstring needle = std::wstring(L"\"") + key + L"\"";
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::wstring::npos) {
+        size_t i = pos + needle.size();
+        while (i < text.size() && (text[i] == L' ' || text[i] == L'\t' || text[i] == L'\r' || text[i] == L'\n')) ++i;
+        if (i >= text.size() || text[i] != L':') {
+            pos += needle.size();
+            continue;
+        }
+        ++i;
+        while (i < text.size() && (text[i] == L' ' || text[i] == L'\t' || text[i] == L'\r' || text[i] == L'\n')) ++i;
+        if (i >= text.size() || text[i] != L'[') return false;
+        ++i;
+        for (;;) {
+            while (i < text.size() && (text[i] == L' ' || text[i] == L'\t' || text[i] == L'\r' || text[i] == L'\n')) ++i;
+            if (i >= text.size()) return false;
+            if (text[i] == L']') return true;
+            std::wstring item;
+            size_t end = 0;
+            if (!ParseJsonStringAt(text, i, &item, &end)) return false;
+            values->push_back(std::move(item));
+            i = end;
+            while (i < text.size() && (text[i] == L' ' || text[i] == L'\t' || text[i] == L'\r' || text[i] == L'\n')) ++i;
+            if (i < text.size() && text[i] == L',') {
+                ++i;
+                continue;
+            }
+            if (i < text.size() && text[i] == L']') return true;
+            return false;
+        }
+    }
+    return false;
+}
+
+inline bool ParseFxSoundStatusJson(const std::wstring& json, FxSoundStatus* out) {
+    if (!out) return false;
+    FxSoundStatus s;
+    if (!FindJsonStringValue(json, L"selected_output", &s.selectedOutput)) return false;
+    if (!FindJsonStringArray(json, L"output_devices", &s.outputDevices)) return false;
+    s.valid = !s.outputDevices.empty();
+    *out = std::move(s);
+    return true;
+}
+
+inline std::wstring FxSoundStatusPath() {
+    wchar_t appdata[1024] = {};
+    const DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, ARRAYSIZE(appdata));
+    if (n == 0 || n >= ARRAYSIZE(appdata)) return std::wstring();
+    return std::wstring(appdata) + L"\\FxSound\\status.json";
+}
+
+inline bool ReadFxSoundStatusFile(FxSoundStatus* out) {
+    const std::wstring path = FxSoundStatusPath();
+    if (path.empty()) return false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 || size.QuadPart > 512 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got == 0) return false;
+    bytes.resize(got);
+    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (chars <= 0) chars = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (chars <= 0) return false;
+    std::wstring text(static_cast<size_t>(chars), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), text.data(), chars);
+    return ParseFxSoundStatusJson(text, out);
+}
+
+// Read-only lookup of the path of an already-running process (no state change).
+inline std::wstring FindRunningProcessPath(const wchar_t* exeName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return std::wstring();
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    std::wstring path;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) != 0) continue;
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!h) continue;
+            wchar_t buf[1024] = {};
+            DWORD size = ARRAYSIZE(buf);
+            if (QueryFullProcessImageNameW(h, 0, buf, &size) && size > 0) path.assign(buf, size);
+            CloseHandle(h);
+            if (!path.empty()) break;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return path;
+}
+
+// Runs a short-lived FxSound.exe CLI helper; the running FxSound instance
+// receives the command and the helper exits. Returns exit code or 0xFFFFFFFF.
+inline DWORD RunFxSoundCommand(const std::wstring& exePath, const std::wstring& args, DWORD timeoutMs) {
+    if (exePath.empty() || exePath.find(L'"') != std::wstring::npos) return 0xFFFFFFFFu;
+    std::wstring cmd = L"\"" + exePath + L"\" " + args;
+    std::vector<wchar_t> line(cmd.begin(), cmd.end());
+    line.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exePath.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+        return 0xFFFFFFFFu;
+    }
+    const DWORD wr = WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD exitCode = 0xFFFFFFFFu;
+    if (wr == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
+    // On timeout only close our handles: never terminate any FxSound process.
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exitCode;
+}
+
+inline bool QueryFxSoundStatus(const std::wstring& exePath, FxSoundStatus* out, DWORD timeoutMs = 1500) {
+    const ULONGLONG started = GetTickCount64();
+    const DWORD code = RunFxSoundCommand(exePath, L"--status", timeoutMs);
+    FxSoundStatus st;
+    bool ok = false;
+    for (int attempt = 0; attempt < 5 && !ok && code != 0xFFFFFFFFu; ++attempt) {
+        if (ReadFxSoundStatusFile(&st)) {
+            ok = true;
+        } else {
+            Sleep(20);
+        }
+    }
+    Wh_Log(L"AudioScene: FxSoundCLI --status exit=0x%08lX ok=%d selected=\"%ls\" outputs=%zu durationMs=%llu tid=%lu",
+           code, ok ? 1 : 0, ok ? st.selectedOutput.c_str() : L"", ok ? st.outputDevices.size() : 0,
+           static_cast<unsigned long long>(GetTickCount64() - started), GetCurrentThreadId());
+    if (ok && out) *out = std::move(st);
+    return ok;
+}
+
+inline bool SetFxSoundOutput(const std::wstring& exePath, const std::wstring& deviceName, FxSoundStatus* verified) {
+    if (deviceName.empty() || deviceName.find(L'"') != std::wstring::npos ||
+        deviceName.find(L'\r') != std::wstring::npos || deviceName.find(L'\n') != std::wstring::npos) {
+        return false;
+    }
+    const ULONGLONG started = GetTickCount64();
+    const DWORD code = RunFxSoundCommand(exePath, L"--output=\"" + deviceName + L"\"", 2500);
+    FxSoundStatus st;
+    bool ok = false;
+    // The running FxSound handles --output asynchronously, so --status right
+    // after the helper exits can still report the previous device. Poll with a
+    // bounded total deadline instead of claiming failure or blocking the UI.
+    for (int attempt = 0; attempt < 12 && !ok; ++attempt) {
+        const ULONGLONG elapsed = GetTickCount64() - started;
+        if (elapsed >= 2000) break;
+        if (attempt > 0) Sleep(40);
+        const DWORD remaining = static_cast<DWORD>(2000 - elapsed);
+        FxSoundStatus current;
+        if (QueryFxSoundStatus(exePath, &current, remaining < 800 ? remaining : 800) &&
+            _wcsicmp(current.selectedOutput.c_str(), deviceName.c_str()) == 0) {
+            st = std::move(current);
+            ok = true;
+        }
+    }
+    Wh_Log(L"AudioScene: FxSoundCLI --output target=\"%ls\" exit=0x%08lX verified=%d durationMs=%llu tid=%lu",
+           deviceName.c_str(), code, ok ? 1 : 0,
+           static_cast<unsigned long long>(GetTickCount64() - started), GetCurrentThreadId());
+    if (ok && verified) *verified = std::move(st);
+    return ok;
+}
+
+inline bool SameDeviceList(const std::vector<DeviceInfo>& a, const std::vector<DeviceInfo>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].id != b[i].id || a[i].name != b[i].name) return false;
+    }
+    return true;
+}
+
 inline std::wstring DeviceIdOf(IMMDevice* dev) {
     if (!dev) return std::wstring();
     LPWSTR id = nullptr;
@@ -122,6 +420,7 @@ struct ComScope {
 inline bool Refresh() {
     ComScope com;
     State s;
+    bool defaultRenderIsFxSound = false;
     ComPtr<IMMDeviceEnumerator> en;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
         auto enumerate = [&](EDataFlow flow, std::vector<DeviceInfo>& list) {
@@ -152,6 +451,10 @@ inline bool Refresh() {
             const std::wstring id = DeviceIdOf(out.Get());
             for (size_t i = 0; i < s.outputs.size(); ++i) {
                 if (_wcsicmp(s.outputs[i].id.c_str(), id.c_str()) == 0) s.outputIndex = static_cast<int>(i);
+            }
+            if (s.outputIndex >= 0 && static_cast<size_t>(s.outputIndex) < s.outputs.size() &&
+                IsFxSoundEndpoint(s.outputs[static_cast<size_t>(s.outputIndex)])) {
+                defaultRenderIsFxSound = true;
             }
             {
                 // PKEY_AudioEndpoint_FormFactor, defined locally so no extra import library is needed.
@@ -204,6 +507,31 @@ inline bool Refresh() {
                 if (SUCCEEDED(vol->GetMute(&muted))) s.micMuted = muted != FALSE;
             }
         }
+        bool hasFxSoundEndpoint = false;
+        for (const DeviceInfo& d : s.outputs) {
+            if (IsFxSoundEndpoint(d)) {
+                hasFxSoundEndpoint = true;
+                break;
+            }
+        }
+        if (defaultRenderIsFxSound) {
+            // Windows' default endpoint is FxSound's virtual mixer. Show the
+            // physical output FxSound currently routes to, not the mixer name.
+            std::lock_guard<std::mutex> fxLock(g_fxStatusMutex);
+            if (g_fxStatus.valid && !g_fxStatus.selectedOutput.empty()) {
+                s.outputName = g_fxStatus.selectedOutput;
+            }
+        }
+        if (hasFxSoundEndpoint) {
+            std::lock_guard<std::mutex> fxLock(g_fxStatusMutex);
+            if (g_fxStatus.valid) {
+                s.fxSoundActive = true;
+                // While FxSound switches output it briefly makes the physical
+                // endpoint default before reclaiming it; keep showing the real
+                // routed output in both phases.
+                if (!g_fxStatus.selectedOutput.empty()) s.outputName = g_fxStatus.selectedOutput;
+            }
+        }
     }
     {
         bool changed = false;
@@ -212,20 +540,56 @@ inline bool Refresh() {
             changed = s.masterPercent != g_state.masterPercent || s.muted != g_state.muted ||
                       s.micPercent != g_state.micPercent || s.micMuted != g_state.micMuted ||
                       s.outputName != g_state.outputName || s.inputName != g_state.inputName ||
-                      s.valid != g_state.valid || s.outputs.size() != g_state.outputs.size() ||
-                      s.inputs.size() != g_state.inputs.size();
+                      s.valid != g_state.valid || s.outputIndex != g_state.outputIndex ||
+                      s.inputIndex != g_state.inputIndex || s.outputFormFactor != g_state.outputFormFactor ||
+                      s.fxSoundActive != g_state.fxSoundActive ||
+                      !SameDeviceList(s.outputs, g_state.outputs) || !SameDeviceList(s.inputs, g_state.inputs);
             g_state = std::move(s);
         }
         g_revision.fetch_add(1, std::memory_order_relaxed);
         if (changed) {
             const State copy = Get();
-            Wh_Log(L"AudioScene: valid=%d master=%d muted=%d mic=%d/%d out=\"%ls\" in=\"%ls\" outs=%zu ins=%zu",
+            Wh_Log(L"AudioScene: valid=%d master=%d muted=%d mic=%d/%d out=\"%ls\" idx=%d/%d formFactor=%d in=\"%ls\" outs=%zu ins=%zu",
                    copy.valid ? 1 : 0, copy.masterPercent, copy.muted ? 1 : 0, copy.micPercent,
-                   copy.micMuted ? 1 : 0, copy.outputName.c_str(), copy.inputName.c_str(), copy.outputs.size(),
-                   copy.inputs.size());
+                   copy.micMuted ? 1 : 0, copy.outputName.c_str(), copy.outputIndex, copy.inputIndex,
+                   copy.outputFormFactor, copy.inputName.c_str(), copy.outputs.size(), copy.inputs.size());
         }
         return changed;
     }
+}
+
+// Refreshes FxSound's selected physical output from the running app (CLI
+// --status) when FxSound owns the Windows default endpoint. Runs on the audio
+// worker thread only; never called from the UI/render thread.
+inline bool RefreshFxSoundStatusForCurrentDefault() {
+    const State snapshot = Get();
+    bool hasFxEndpoint = false;
+    for (const DeviceInfo& d : snapshot.outputs) {
+        if (IsFxSoundEndpoint(d)) {
+            hasFxEndpoint = true;
+            break;
+        }
+    }
+    FxSoundStatus st;
+    bool ok = false;
+    if (hasFxEndpoint) {
+        const std::wstring exe = FindRunningProcessPath(L"FxSound.exe");
+        if (!exe.empty()) ok = QueryFxSoundStatus(exe, &st);
+    }
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_fxStatusMutex);
+        if (ok) {
+            changed = !g_fxStatus.valid || g_fxStatus.selectedOutput != st.selectedOutput ||
+                      g_fxStatus.outputDevices != st.outputDevices;
+            g_fxStatus = std::move(st);
+        } else if (g_fxStatus.valid) {
+            g_fxStatus = FxSoundStatus{};
+            changed = true;
+        }
+    }
+    if (changed) Refresh();
+    return changed;
 }
 
 inline void CommitEndpointChange() { Refresh(); }
@@ -365,13 +729,19 @@ inline bool ToggleMicMuted() {
 
 inline bool SetDefaultEndpoint(const std::wstring& deviceId, EDataFlow flow) {
     if (deviceId.empty()) return false;
+    const ULONGLONG started = GetTickCount64();
+    const DWORD tid = GetCurrentThreadId();
     bool ok = false;
+    HRESULT hrSet = E_FAIL;
+    HRESULT hrCom = E_FAIL;
+    HRESULT hrCreate = E_FAIL;
     {
         ComScope com;
+        hrCom = com.hr;
         ComPtr<IUnknown> unknown;
-        if (SUCCEEDED(CoCreateInstance(__uuidof(PolicyConfigClient), nullptr, CLSCTX_ALL, IID_PolicyConfig,
-                                       reinterpret_cast<void**>(unknown.GetAddressOf()))) &&
-            unknown) {
+        hrCreate = CoCreateInstance(__uuidof(PolicyConfigClient), nullptr, CLSCTX_ALL, IID_PolicyConfig,
+                                    reinterpret_cast<void**>(unknown.GetAddressOf()));
+        if (SUCCEEDED(hrCreate) && unknown) {
             // IPolicyConfig vtable: IUnknown (0..2), then GetMixFormat (3),
             // GetDeviceFormat (4), ResetDeviceFormat (5), SetDeviceFormat (6),
             // GetProcessingPeriod (7), SetProcessingPeriod (8), GetShareMode (9),
@@ -380,123 +750,85 @@ inline bool SetDefaultEndpoint(const std::wstring& deviceId, EDataFlow flow) {
             using SetDefaultEndpointFn = HRESULT(STDMETHODCALLTYPE*)(void*, PCWSTR, ERole);
             void** vtbl = *reinterpret_cast<void***>(unknown.Get());
             const auto setDefault = reinterpret_cast<SetDefaultEndpointFn>(vtbl[13]);
-            const HRESULT hr1 = setDefault(unknown.Get(), deviceId.c_str(), eConsole);
-            const HRESULT hr2 = setDefault(unknown.Get(), deviceId.c_str(), eMultimedia);
-            const HRESULT hr3 = setDefault(unknown.Get(), deviceId.c_str(), eCommunications);
-            ok = SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3);
+            // Change only the media output role. Windows keeps the Console
+            // playback role in step with Multimedia, while Communications is
+            // an independent voice/headset choice that a music output switch
+            // must not alter.
+            hrSet = setDefault(unknown.Get(), deviceId.c_str(), eMultimedia);
+            ok = SUCCEEDED(hrSet);
         }
     }
-    Wh_Log(L"AudioScene: SetDefaultEndpoint(flow=%d) ok=%d", static_cast<int>(flow), ok ? 1 : 0);
     Refresh();
+    Wh_Log(L"AudioScene: SetDefaultEndpoint tid=%lu flow=%d method=IPolicyConfig::SetDefaultEndpoint role=eMultimedia device=\"%ls\" comHr=0x%08lX createHr=0x%08lX hr=0x%08lX ok=%d durationMs=%llu",
+           tid, static_cast<int>(flow), deviceId.c_str(), static_cast<unsigned long>(hrCom),
+           static_cast<unsigned long>(hrCreate), static_cast<unsigned long>(hrSet), ok ? 1 : 0,
+           static_cast<unsigned long long>(GetTickCount64() - started));
     return ok;
 }
 
-// ---- FxSound workaround ------------------------------------------------
-// When FxSound runs it is the default playback device and immediately grabs
-// the default role back after any other endpoint is selected (measured: under
-// 250 ms), which made "Сменить" look like it worked once and then stopped
-// changing anything. While the user has cycled to a real device we suspend
-// FxSound so the choice sticks; cycling back to the FxSound endpoint resumes
-// it, and shutdown always resumes it so the user's app is never left frozen.
-inline std::vector<HANDLE>& SuspendedFxSound() {
-    static std::vector<HANDLE> handles;
-    return handles;
-}
-inline std::atomic<bool> g_fxSwitchInProgress{false};
-inline HANDLE g_fxPauseMutex = nullptr;
-inline bool FxSwitchInProgress() { return g_fxSwitchInProgress.load(std::memory_order_relaxed); }
-struct FxSwitchGuard {
-    FxSwitchGuard() { g_fxSwitchInProgress.store(true, std::memory_order_relaxed); }
-    ~FxSwitchGuard() { g_fxSwitchInProgress.store(false, std::memory_order_relaxed); }
-};
-
-inline bool IsFxSoundEndpoint(const DeviceInfo& d) {
-    return ContainsCI(d.id, L"FxSound") || ContainsCI(d.name, L"FxSound");
-}
-
-inline bool FxSoundIsEndpoint(const State& s, int index) {
-    return index >= 0 && static_cast<size_t>(index) < s.outputs.size() && IsFxSoundEndpoint(s.outputs[static_cast<size_t>(index)]);
-}
-
-inline bool SuspendFxSound() {
-    typedef LONG(NTAPI* NtSuspendProcess_t)(HANDLE);
-    static NtSuspendProcess_t suspend = reinterpret_cast<NtSuspendProcess_t>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess"));
-    if (!suspend) return false;
-    auto& handles = SuspendedFxSound();
-    if (!handles.empty()) return true;  // already suspended by us
-    // Each monitor runs its own DeskPulse process. Only the first one may
-    // suspend FxSound: suspending an already-suspended process would stack
-    // suspend counts and the second instance's resume would leave it frozen.
-    if (!g_fxPauseMutex) {
-        HANDLE m = CreateMutexW(nullptr, FALSE, L"Local\\DeskPulse.FxSoundPaused");
-        if (m) {
-            if (GetLastError() == ERROR_ALREADY_EXISTS) {
-                CloseHandle(m);
-                Wh_Log(L"AudioScene: FxSound already paused by another DeskPulse instance");
-                return true;
-            }
-            g_fxPauseMutex = m;
-        }
-    }
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    bool any = false;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, L"FxSound.exe") != 0) continue;
-            HANDLE h = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pe.th32ProcessID);
-            if (!h) continue;
-            if (suspend(h) == 0) {
-                handles.push_back(h);
-                any = true;
-                Wh_Log(L"AudioScene: paused FxSound (pid %lu) so the chosen output stays default", pe.th32ProcessID);
-            } else {
-                CloseHandle(h);
-            }
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-    if (!any && g_fxPauseMutex) {
-        ReleaseMutex(g_fxPauseMutex);
-        CloseHandle(g_fxPauseMutex);
-        g_fxPauseMutex = nullptr;
-    }
-    return any;
-}
-
-inline void ResumeFxSound() {
-    typedef LONG(NTAPI* NtResumeProcess_t)(HANDLE);
-    static NtResumeProcess_t resume = reinterpret_cast<NtResumeProcess_t>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtResumeProcess"));
-    auto& handles = SuspendedFxSound();
-    if (!handles.empty()) {
-        for (HANDLE h : handles) {
-            if (resume) resume(h);
-            CloseHandle(h);
-        }
-        handles.clear();
-        Wh_Log(L"AudioScene: resumed FxSound");
-    }
-    if (g_fxPauseMutex) {
-        ReleaseMutex(g_fxPauseMutex);
-        CloseHandle(g_fxPauseMutex);
-        g_fxPauseMutex = nullptr;
-    }
-}
-
-inline void ResumeSuspended() { ResumeFxSound(); }
-inline bool HasSuspendedFxSound() { return !SuspendedFxSound().empty(); }
-
-// Moves to the next active device of the given flow (wraps around). Returns
-// the index selected, or -1 when fewer than two devices exist.
+// Moves to the next active output (wraps around). Returns the index selected,
+// or -1 when no switch was possible. Never blocks the caller's UI thread:
+// callers queue this onto the audio worker. FxSound is never suspended; when
+// it owns the Windows default endpoint its own CLI changes the physical output.
 inline int CycleDefaultDevice(EDataFlow flow) {
-    FxSwitchGuard switchGuard;
-    State s = Get();
+    const ULONGLONG started = GetTickCount64();
+    const DWORD tid = GetCurrentThreadId();
     Refresh();
-    s = Get();
+    State s = Get();
+    const bool defaultRenderIsFxSound = s.outputIndex >= 0 &&
+        static_cast<size_t>(s.outputIndex) < s.outputs.size() &&
+        IsFxSoundEndpoint(s.outputs[static_cast<size_t>(s.outputIndex)]);
+    if (flow == eRender && (s.fxSoundActive || defaultRenderIsFxSound)) {
+        const std::wstring exe = FindRunningProcessPath(L"FxSound.exe");
+        if (!exe.empty()) {
+            FxSoundStatus st;
+            if (QueryFxSoundStatus(exe, &st) && st.outputDevices.size() >= 2) {
+                {
+                    std::lock_guard<std::mutex> lock(g_fxStatusMutex);
+                    g_fxStatus = st;
+                }
+                int cur = -1;
+                for (size_t i = 0; i < st.outputDevices.size(); ++i) {
+                    if (_wcsicmp(st.outputDevices[i].c_str(), st.selectedOutput.c_str()) == 0) {
+                        cur = static_cast<int>(i);
+                        break;
+                    }
+                }
+                const int next = (cur < 0) ? 0 : (cur + 1) % static_cast<int>(st.outputDevices.size());
+                const std::wstring targetName = st.outputDevices[static_cast<size_t>(next)];
+                if (!targetName.empty() && _wcsicmp(targetName.c_str(), st.selectedOutput.c_str()) != 0) {
+                    Wh_Log(L"AudioScene: cycle begin tid=%lu method=FxSoundCLI current=\"%ls\" target=\"%ls\" roles=none",
+                           tid, st.selectedOutput.c_str(), targetName.c_str());
+                    FxSoundStatus verified;
+                    if (SetFxSoundOutput(exe, targetName, &verified)) {
+                        {
+                            std::lock_guard<std::mutex> lock(g_fxStatusMutex);
+                            g_fxStatus = std::move(verified);
+                        }
+                        Refresh();
+                        const State now = Get();
+                        int result = next;
+                        for (size_t i = 0; i < now.outputs.size(); ++i) {
+                            if (_wcsicmp(now.outputs[i].name.c_str(), targetName.c_str()) == 0) {
+                                result = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        Wh_Log(L"AudioScene: cycle end tid=%lu method=FxSoundCLI result=%d \"%ls\" durationMs=%llu",
+                               tid, result, targetName.c_str(),
+                               static_cast<unsigned long long>(GetTickCount64() - started));
+                        return result;
+                    }
+                    Wh_Log(L"AudioScene: cycle end tid=%lu method=FxSoundCLI failed (output unchanged) durationMs=%llu",
+                           tid, static_cast<unsigned long long>(GetTickCount64() - started));
+                    return -1;
+                }
+            } else {
+                Wh_Log(L"AudioScene: FxSound status unavailable or has fewer than two outputs; falling back");
+            }
+        }
+    }
+
     const std::vector<DeviceInfo>* list = (flow == eRender) ? &s.outputs : &s.inputs;
     int cur = s.outputIndex;
     if (flow != eRender) cur = s.inputIndex;
@@ -505,53 +837,15 @@ inline int CycleDefaultDevice(EDataFlow flow) {
     const int next = (cur < 0) ? 0 : (cur + 1) % count;
     const std::wstring targetId = (*list)[static_cast<size_t>(next)].id;
     const std::wstring targetName = (*list)[static_cast<size_t>(next)].name;
-
-    if (flow == eRender && IsFxSoundEndpoint((*list)[static_cast<size_t>(next)])) {
-        // The mixer itself is the destination: let it run again, then select it.
-        ResumeFxSound();
-        SetDefaultEndpoint(targetId, flow);
-        return next;
-    }
-
-    if (flow == eRender) {
-        // FxSound owns the default role while it runs and reclaims it within a
-        // few hundred milliseconds. Pause it first so the choice sticks on the
-        // very first click; it is resumed when the mixer endpoint is selected
-        // again or when DeskPulse exits.
-        bool hasFxSoundEndpoint = false;
-        for (const DeviceInfo& d : s.outputs) {
-            if (IsFxSoundEndpoint(d)) {
-                hasFxSoundEndpoint = true;
-                break;
-            }
-        }
-        if (hasFxSoundEndpoint) {
-            SuspendFxSound();
-        }
-    }
-
-    SetDefaultEndpoint(targetId, flow);
-    if (flow != eRender) return next;
-
-    // Verify the switch and try once more if something stole the default back.
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        Sleep(180);
-        Refresh();
-        const State now = Get();
-        if (now.outputIndex == next) break;
-        if (FxSoundIsEndpoint(now, now.outputIndex)) {
-            SuspendFxSound();
-        }
-        SetDefaultEndpoint(targetId, flow);
-    }
+    Wh_Log(L"AudioScene: cycle begin tid=%lu method=IPolicyConfig current=%d target=%d \"%ls\" role=eMultimedia",
+           tid, cur, next, targetName.c_str());
+    const bool ok = SetDefaultEndpoint(targetId, flow);
     Refresh();
     const State finalState = Get();
-    Wh_Log(L"AudioScene: cycle output %d -> %d '%ls' (%ls; FxSound endpoints=%d)",
-           cur, next, targetName.c_str(),
-           finalState.outputIndex == next ? L"applied" : L"reverted",
-           finalState.outputIndex >= 0 && static_cast<size_t>(finalState.outputIndex) < finalState.outputs.size() &&
-                   IsFxSoundEndpoint(finalState.outputs[static_cast<size_t>(finalState.outputIndex)]) ? 1 : 0);
-    return next;
+    Wh_Log(L"AudioScene: cycle end tid=%lu method=IPolicyConfig target=%d \"%ls\" applied=%d durationMs=%llu",
+           tid, next, targetName.c_str(), ok && finalState.outputIndex == next ? 1 : 0,
+           static_cast<unsigned long long>(GetTickCount64() - started));
+    return ok ? next : -1;
 }
 
 }  // namespace AudioScene

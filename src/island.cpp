@@ -9145,7 +9145,16 @@ HANDLE g_mediaThread = nullptr;
 HANDLE g_audioThread = nullptr;
 HANDLE g_audioSceneThread = nullptr;
 HANDLE g_audioRefreshEvent = nullptr;          // wakes the AudioScene worker on demand
+std::atomic<int> g_audioOutputCycleRequests{0}; // queued Volume "switch output" clicks
 std::atomic<int> g_audioSceneVisibleCount{0};  // overlay windows showing the Volume scene
+
+// Called from UI threads (overlay WndProc / automation). The actual COM work
+// (Refresh, PolicyConfig, FxSound CLI) runs on the audio worker so clicking
+// "Сменить" never blocks the UI or waits on audio notifications.
+void RequestAudioOutputCycle() {
+    g_audioOutputCycleRequests.fetch_add(1, std::memory_order_relaxed);
+    if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+}
 HANDLE g_sysMonitorThread = nullptr;           // System Monitor sampling worker (off the UI thread)
 HANDLE g_sysMonitorWake = nullptr;             // wakes it when visibility/refresh settings change
 std::atomic<int> g_sysMonitorVisibleCount{0};  // overlay windows showing System Monitor
@@ -18236,16 +18245,17 @@ DWORD WINAPI AudioSceneThreadProc(void*) {
         const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, visible ? 15000 : INFINITE);
         if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
         if (wr == WAIT_TIMEOUT && g_audioSceneVisibleCount.load(std::memory_order_relaxed) <= 0) continue;
+        int pending = g_audioOutputCycleRequests.exchange(0, std::memory_order_relaxed);
+        for (int i = 0; i < pending; ++i) {
+            AudioScene::CycleDefaultDevice(eRender);
+        }
         const bool changed = AudioScene::Refresh();
-        if (changed) g_layoutDirty = true;
-        // If the user picked FxSound again from Windows' own sound UI (or another
-        // app did), release the pause so the mixer can work again.
-        if (AudioScene::HasSuspendedFxSound() && !AudioScene::FxSwitchInProgress()) {
-            const AudioScene::State st = AudioScene::Get();
-            if (AudioScene::FxSoundIsEndpoint(st, st.outputIndex)) AudioScene::ResumeFxSound();
+        const bool fxChanged = AudioScene::RefreshFxSoundStatusForCurrentDefault();
+        if (changed || fxChanged || pending > 0) {
+            g_layoutDirty = true;
+            PostToOverlays(WM_NULL);
         }
     }
-    AudioScene::ResumeSuspended();
     return 0;
 }
 
@@ -20840,14 +20850,20 @@ public:
 
     // MMDevice API calls are not allowed from inside these callbacks, so the
     // render thread rebinds; the posted message wakes it even while parked.
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
-        if (flow == eRender && role == eConsole) {
-            ++g_audioEndpointVersion;
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR deviceId) override {
+        const bool renderRole = flow == eRender && (role == eConsole || role == eMultimedia);
+        const bool captureRole = flow == eCapture && (role == eConsole || role == eMultimedia);
+        if (renderRole) {
+            const unsigned version = ++g_audioEndpointVersion;
             g_volumeEndpointStale = true;
+            Wh_Log(L"AudioScene: OnDefaultDeviceChanged render role=%d device=\"%ls\" rev=%u tid=%lu",
+                   static_cast<int>(role), deviceId ? deviceId : L"", version, GetCurrentThreadId());
             if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
             PostToOverlays(WM_NULL);
-        } else if (flow == eCapture && role == eConsole) {
+        } else if (captureRole) {
             g_micEndpointStale = true;
+            Wh_Log(L"AudioScene: OnDefaultDeviceChanged capture role=%d device=\"%ls\" tid=%lu",
+                   static_cast<int>(role), deviceId ? deviceId : L"", GetCurrentThreadId());
             if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
             PostToOverlays(WM_NULL);
         }
@@ -20855,15 +20871,19 @@ public:
     }
     // Device list changes (plug/unplug, enable/disable) arrive here; the
     // AudioScene worker rebuilds the device lists on demand instead of a timer.
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR deviceId, DWORD newState) override {
+        Wh_Log(L"AudioScene: OnDeviceStateChanged state=0x%lx device=\"%ls\" tid=%lu",
+               newState, deviceId ? deviceId : L"", GetCurrentThreadId());
         if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR deviceId) override {
+        Wh_Log(L"AudioScene: OnDeviceAdded device=\"%ls\" tid=%lu", deviceId ? deviceId : L"", GetCurrentThreadId());
         if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR deviceId) override {
+        Wh_Log(L"AudioScene: OnDeviceRemoved device=\"%ls\" tid=%lu", deviceId ? deviceId : L"", GetCurrentThreadId());
         if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
         return S_OK;
     }
@@ -20926,17 +20946,28 @@ void BindVolumeEndpoint() {
     if (!g_volumeEndpointStale.exchange(false)) {
         return;
     }
+    const ULONGLONG started = GetTickCount64();
+    const DWORD tid = GetCurrentThreadId();
+    HRESULT hrEnumRegister = S_OK;
+    HRESULT hrDefault = E_FAIL;
+    HRESULT hrActivate = E_FAIL;
+    HRESULT hrNotify = E_FAIL;
+    bool ok = false;
 
     if (!g_volumeNotifyClient) {
         g_volumeNotifyClient = new VolumeNotifyClient();
     }
     if (!g_volumeEnumerator) {
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                    IID_PPV_ARGS(&g_volumeEnumerator)))) {
+        hrEnumRegister = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          IID_PPV_ARGS(&g_volumeEnumerator));
+        if (FAILED(hrEnumRegister) || !g_volumeEnumerator) {
             g_volumeEnumerator.Reset();
+            Wh_Log(L"AudioScene: BindVolumeEndpoint tid=%lu CoCreateInstance hr=0x%08lX failed durationMs=%llu",
+                   tid, static_cast<unsigned long>(hrEnumRegister),
+                   static_cast<unsigned long long>(GetTickCount64() - started));
             return;
         }
-        g_volumeEnumerator->RegisterEndpointNotificationCallback(g_volumeNotifyClient);
+        hrEnumRegister = g_volumeEnumerator->RegisterEndpointNotificationCallback(g_volumeNotifyClient);
     }
 
     if (g_endpointVolume) {
@@ -20945,37 +20976,46 @@ void BindVolumeEndpoint() {
     }
 
     ComPtr<IMMDevice> device;
-    HRESULT hr = g_volumeEnumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-    UpdateDefaultOutputBluetoothFlag(SUCCEEDED(hr) ? device.Get() : nullptr);
-    if (SUCCEEDED(hr)) {
-        hr = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
-                              reinterpret_cast<void**>(g_endpointVolume.GetAddressOf()));
+    hrDefault = g_volumeEnumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    UpdateDefaultOutputBluetoothFlag(SUCCEEDED(hrDefault) ? device.Get() : nullptr);
+    if (SUCCEEDED(hrDefault)) {
+        hrActivate = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                      reinterpret_cast<void**>(g_endpointVolume.GetAddressOf()));
     }
-    if (SUCCEEDED(hr)) {
-        hr = g_endpointVolume->RegisterControlChangeNotify(g_volumeNotifyClient);
+    if (SUCCEEDED(hrActivate)) {
+        hrNotify = g_endpointVolume->RegisterControlChangeNotify(g_volumeNotifyClient);
     }
 
     float level = 0.0f;
     BOOL muted = FALSE;
-    if (SUCCEEDED(hr) && SUCCEEDED(g_endpointVolume->GetMasterVolumeLevelScalar(&level)) &&
+    if (SUCCEEDED(hrNotify) && SUCCEEDED(g_endpointVolume->GetMasterVolumeLevelScalar(&level)) &&
         SUCCEEDED(g_endpointVolume->GetMute(&muted))) {
         // Baseline only: switching device must not pop the flyout.
         ApplyVolumeReading(level, muted != FALSE, false);
+        ok = true;
     } else if (g_endpointVolume) {
         g_endpointVolume->UnregisterControlChangeNotify(g_volumeNotifyClient);
         g_endpointVolume.Reset();
     }
+    Wh_Log(L"AudioScene: BindVolumeEndpoint tid=%lu notifyClient=%d enumRegisterHr=0x%08lX defaultHr=0x%08lX activateHr=0x%08lX volumeNotifyHr=0x%08lX ok=%d durationMs=%llu",
+           tid, g_volumeNotifyClient ? 1 : 0, static_cast<unsigned long>(hrEnumRegister),
+           static_cast<unsigned long>(hrDefault), static_cast<unsigned long>(hrActivate),
+           static_cast<unsigned long>(hrNotify), ok ? 1 : 0,
+           static_cast<unsigned long long>(GetTickCount64() - started));
 }
 
 void UnbindVolumeEndpoint() {
+    HRESULT hrEnumUnregister = S_OK;
     if (g_volumeNotifyClient) {
         if (g_endpointVolume) {
             g_endpointVolume->UnregisterControlChangeNotify(g_volumeNotifyClient);
         }
         if (g_volumeEnumerator) {
-            g_volumeEnumerator->UnregisterEndpointNotificationCallback(g_volumeNotifyClient);
+            hrEnumUnregister = g_volumeEnumerator->UnregisterEndpointNotificationCallback(g_volumeNotifyClient);
         }
     }
+    Wh_Log(L"AudioScene: UnbindVolumeEndpoint tid=%lu enumUnregisterHr=0x%08lX",
+           GetCurrentThreadId(), static_cast<unsigned long>(hrEnumUnregister));
     g_endpointVolume.Reset();
     g_volumeEnumerator.Reset();
     if (g_volumeNotifyClient) {
@@ -41378,7 +41418,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         if (btn == 0) {
                             AudioScene::ToggleMute();
                         } else if (btn == 1) {
-                            AudioScene::CycleDefaultDevice(eRender);
+                            RequestAudioOutputCycle();
                         }
                         g_layoutDirty = true;
                         return 0;
@@ -45276,7 +45316,7 @@ static void Run() {
                                        event.subject, 4.0);
                 break;
             case Automation::ActionType::SwitchAudioOutput:
-                AudioScene::CycleDefaultDevice(eRender);
+                RequestAudioOutputCycle();
                 break;
             case Automation::ActionType::SetAutostart:
                 Autostart::SetEnabled(rule.value != 0);

@@ -1,5 +1,25 @@
 # История изменений DeskPulse
 
+## DeskPulse V.1.1.3 (1.1.3) — 25.12.2026
+
+Версия 1.1.3 (`FileVersion 1.1.3.0`, `ProductVersion 1.1.3`), тег `v1.1.3`, отображаемое имя DeskPulse V.1.1.3. Публичный выпуск. Пользовательские данные и настройки `%APPDATA%\DeskPulse` сохраняются.
+
+### Исправление переключения аудиовыхода и конфликта с FxSound
+
+- Устранена первопричина зависания стороннего приложения FX (FxSound) и отказа горячей клавиши `Ctrl+Shift+W` (Ulanzi D200X): DeskPulse больше не приостанавливает и не возобновляет процесс `FxSound.exe` через `NtSuspendProcess`/`NtResumeProcess`. Удалён обход `SuspendFxSound`/`ResumeFxSound`, mutex `DeskPulse.FxSoundPaused` и авто-возобновление в аудио-потоке; закрытие DeskPulse и аварийное завершение больше не оставляют FxSound приостановленным.
+- При запущенном FxSound, который владеет устройством вывода Windows, «Сменить» в сцене Volume переключает физический выход через штатный CLI уже запущенного FxSound (`--status`/`--output`), без перезапуска, завершения или приостановки FxSound; команда выполняется фоново с ограниченными тайм-аутами и проверкой результата. Горячая клавиша `Ctrl+Shift+W` продолжает работать после каждого переключения DeskPulse.
+- `IPolicyConfig::SetDefaultEndpoint` теперь меняет только роль `eMultimedia` (Windows синхронно обновляет `eConsole`); независимая роль `eCommunications` больше не затрагивается.
+- Переключение выхода из кнопки/автоматизации поставлено в очередь аудио-потока (`RequestAudioOutputCycle`): UI-поток больше не блокируется COM-вызовами и `Sleep(180)`; убрана проверка с ожиданием до 360 мс.
+- Обновление снимка сцены Volume учитывает `outputIndex`, `inputIndex`, `outputFormFactor`, состав списков устройств и активный FxSound; при активном FxSound показывается фактический физический выход, включая короткий переходный период смены устройства.
+- Уведомления `IMMNotificationClient` обрабатывают роли `eConsole` и `eMultimedia`; регистрация `IMMNotificationClient` выполняется один раз, `IAudioEndpointVolumeCallback` перепривязывается только при смене endpoint. Добавлено ограниченное диагностическое логирование (`DESKPULSE_LOG`): время/длительность, устройство, метод, HRESULT, COM init, callback-события.
+
+### Версия, документация и проверка
+
+- Единый источник версии: `CMakeLists.txt` (`1.1.3`, `DESKPULSE_RELEASE_NAME "V.1.1.3"`) → `DeskPulseVersion.h` → ресурс EXE (`FileVersion 1.1.3.0`, `ProductVersion 1.1.3`) → окно «О программе» и модуль обновлений.
+- Обновлены `README.md`, `INSTALL.md`, `CHANGELOG.md`, `docs/PUBLISHING.md`, `build_installer.bat`; подготовлены примечания к релизу `release/DeskPulse-V.1.1.3-Release-notes.md`.
+- Автотесты ядра: **436 проверок, 0 ошибок**. Расширенная проверка переключения аудио: **130 проверок, 0 ошибок**, 20 чередующихся переключений DeskPulse ↔ `Ctrl+Shift+W`; FxSound остаётся тем же процессом (`Responding`, отвечает на `WM_NULL`), число процессов FxSound — 1 до и после, физический выход меняется. Пользователь подтвердил работу на физической кнопке Ulanzi D200X.
+- Итоговая Release-сборка: `dist\DeskPulse.exe`, `dist\DeskPulse-Portable.zip`, `dist\SHA256SUMS.txt`.
+
 ## DeskPulse V.1.1.2 (1.1.2) — 25.12.2026
 
 Версия 1.1.2 (`FileVersion 1.1.2.0`, `ProductVersion 1.1.2`), тег `v1.1.2`, отображаемое имя DeskPulse V.1.1.2. Публичный выпуск. Пользовательские данные и настройки `%APPDATA%\DeskPulse` сохраняются.
