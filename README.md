@@ -1,6 +1,24 @@
-# DeskPulse V.1.1.2
+<h1 align="center">DeskPulse</h1>
 
-**Компактная интерактивная панель для Windows, объединяющая системные инструменты и полезные функции в одном настраиваемом интерфейсе.**
+<p align="center">
+  <b>Компактная интерактивная панель для Windows — системные инструменты, сцены и полезные функции в одном настраиваемом интерфейсе.</b>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-1.1.2-007ec6?style=flat-square" alt="Версия 1.1.2">
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-007ec6?style=flat-square" alt="Платформа Windows x64">
+  <img src="https://img.shields.io/badge/format-portable%20EXE-2ea44f?style=flat-square" alt="Формат: portable EXE">
+  <img src="https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square" alt="Лицензия MIT">
+</p>
+
+<p align="center">
+  <a href="https://github.com/DeskHunt/DeskPulse/releases"><b><u>Скачать последнюю версию</u></b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/DeskHunt/DeskPulse/issues"><b><u>Сообщить о проблеме</u></b></a>
+</p>
+
+> [!TIP]
+> **Один файл — и всё.** DeskPulse не требует установки, Visual C++ Redistributable или дополнительных DLL: скачайте `DeskPulse.exe` из последней версии и запустите его.
 
 DeskPulse живёт в верхней части экрана в стиле Dynamic Island: компактный остров раскрывается при наведении и открывает доступ к часам, громкости, мониторингу системы, Bluetooth, календарю, погоде, таймеру, файлам и буферу обмена — без переключения между окнами.
 
