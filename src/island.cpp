@@ -24821,18 +24821,29 @@ void DeskTimerInstallHooks() {
         DeskPulse::Updater::RequestDownload();
         SettingsUI::NotifyUpdaterChanged();
     };
+    SettingsUI::g_hooks.updateCancelDownload = [] {
+        DeskPulse::Updater::RequestCancelDownload();
+        SettingsUI::NotifyUpdaterChanged();
+    };
     SettingsUI::g_hooks.updateInstall = [] {
         const DeskPulse::Updater::View v = DeskPulse::Updater::MakeView();
-        if (!v.readyToInstall) return;
+        if (!v.readyToInstall || v.installing) return;
+        const std::wstring fromVersion = std::wstring(DESKPULSE_VERSION_STRING);
+        const std::wstring toVersion = v.targetVersion.empty() ? std::wstring(L"новая версия") : v.targetVersion;
         const std::wstring text =
-            L"Установить обновление " + v.releaseLine + L"?\n\n" +
-            L"Источник: " + v.sourceLine + L"\n" +
-            v.hashLine + L"\n\n" +
-            L"DeskPulse будет закрыт, текущий EXE сохранён в резервной копии, затем будет "
-            L"запущена новая версия. При неудачном запуске предыдущая версия будет восстановлена. "
-            L"Настройки и данные в %APPDATA%\\DeskPulse сохраняются.\n\nПродолжить установку?";
+            L"Установить обновление " + fromVersion + L" → " + toVersion + L"?\n\n" +
+            L"Скачанный файл: " + v.downloadedPath + L"\n" +
+            L"Проверка SHA-256: подтверждена перед установкой\n" +
+            v.hashLine + L"\n" +
+            L"Текущий рабочий EXE: " + v.workingExePath + L"\n" +
+            L"Резервная копия: " + v.backupPath + L"\n\n" +
+            L"DeskPulse будет закрыт только после подготовки помощника установки. Помощник сохранит резервную копию, "
+            L"заменит рабочий EXE, запустит новую версию и подтвердит её инициализацию. При неудачном запуске "
+            L"предыдущая версия будет восстановлена из резервной копии. Скачанный проверенный файл останется в «Загрузках», "
+            L"настройки и данные в %APPDATA%\\DeskPulse сохраняются.\n\nПродолжить установку?";
         if (MessageBoxW(SettingsUI::g_wnd, text.c_str(), L"Подтверждение установки обновления",
                         MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+            DeskPulse::Updater::UpdateLog(L"Installation cancelled by user at confirmation dialog");
             return;
         }
         std::wstring error;
@@ -45137,6 +45148,22 @@ static int ParseMonitorArg() {
     return mon;
 }
 
+static std::wstring ParseArgValue(const wchar_t* name) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring value;
+    if (argv) {
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (_wcsicmp(argv[i], name) == 0) {
+                value = argv[i + 1];
+                break;
+            }
+        }
+        LocalFree(argv);
+    }
+    return value;
+}
+
 static std::vector<HMONITOR> ListMonitors() {
     std::vector<HMONITOR> out;
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM lp) -> BOOL {
@@ -45226,6 +45253,7 @@ static bool HandleShortcutCommand() {
 }
 
 static void Run() {
+    const std::wstring updateReadyEvent = ParseArgValue(L"--update-ready-event");
     if (!IsSupportedWindows()) {
         MessageBoxW(nullptr, L"DeskPulse требует Windows 10 x64 (сборка 17763) или новее.",
                     L"DeskPulse", MB_OK | MB_ICONERROR);
@@ -45347,6 +45375,17 @@ static void Run() {
         }, [] {
             BroadcastExitForUpdate();
         });
+        if (!updateReadyEvent.empty()) {
+            HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, updateReadyEvent.c_str());
+            if (ready) {
+                SetEvent(ready);
+                CloseHandle(ready);
+                DeskPulse::Updater::UpdateLog(L"New version initialized and signalled ready: version=%ls path=%ls",
+                                              DESKPULSE_VERSION_STRING, DeskPulse::Updater::CurrentExePath().c_str());
+            } else {
+                DeskPulse::Updater::UpdateLog(L"Ready event not found: %ls (error %lu)", updateReadyEvent.c_str(), GetLastError());
+            }
+        }
         DeskPulse::Updater::StartupMonthlyCheck();
     }
 

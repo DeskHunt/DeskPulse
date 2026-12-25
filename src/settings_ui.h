@@ -59,6 +59,7 @@ struct UiHooks {
     std::wstring (*timerStats)() = nullptr;
     void (*updateCheck)() = nullptr;
     void (*updateDownload)() = nullptr;
+    void (*updateCancelDownload)() = nullptr;
     void (*updateInstall)() = nullptr;
     void (*updateOpenRelease)() = nullptr;
 };
@@ -491,7 +492,7 @@ inline float SwatchCenterX(int i) {
 // They share one generic list renderer: every page is a vertical list of
 // toggles, choices, numbers, buttons, edit fields and info notes.
 enum class PageRowType { Toggle, Choice, Number, Button, Info, Edit };
-enum class PageAction { None, Toggle, Cycle, Number, ClearClipboard, TimerPrimary, TimerReset, TimerSkip, SelectAllDisks, SelectNoDisks, UpdateCheck, UpdateDownload, UpdateInstall, UpdateOpenRelease };
+enum class PageAction { None, Toggle, Cycle, Number, ClearClipboard, TimerPrimary, TimerReset, TimerSkip, SelectAllDisks, SelectNoDisks, UpdateCheck, UpdateDownload, UpdateCancelDownload, UpdateInstall, UpdateOpenRelease };
 
 inline HWND g_edit2 = nullptr;               // native edit for generic Edit rows (weather city / excluded apps)
 inline bool g_genericEditActive = false;
@@ -853,8 +854,9 @@ inline void BuildPageRows() {
             const DeskPulse::Updater::View v = DeskPulse::Updater::MakeView();
             toggle(L"Updater.AutoCheck", L"Автоматически проверять обновления раз в месяц");
             info(L"Установленная версия: " + v.installed);
-            info(L"Последняя проверка: " + v.lastCheck);
-            info(L"Статус: " + v.status);
+            info(L"Текущий рабочий EXE: " + v.installedPath);
+            info(L"Последняя успешная проверка: " + v.lastCheck);
+            info(L"Последняя попытка: " + v.lastAttempt + L" · " + v.status);
             if (!v.message.empty()) info(v.message);
             if (v.hasUpdate) {
                 info(L"Доступный релиз: " + v.releaseLine);
@@ -864,6 +866,10 @@ inline void BuildPageRows() {
             } else {
                 info(L"Источник: github.com/DeskHunt/DeskPulse (HTTPS)");
             }
+            if (v.readyToInstall && !v.downloadedPath.empty()) {
+                info(v.downloadedLine);
+            }
+            if (!v.installResult.empty()) info(v.installResult);
             {
                 PageRow r; r.type = PageRowType::Button; r.action = PageAction::UpdateCheck;
                 r.label = v.checking ? L"Проверка…" : L"Проверить обновления";
@@ -871,20 +877,29 @@ inline void BuildPageRows() {
                 g_pageRows.push_back(std::move(r));
             }
             if (v.hasUpdate) {
-                PageRow r; r.type = PageRowType::Button; r.action = PageAction::UpdateDownload;
-                r.label = v.downloading ? L"Загрузка…" : (v.manualOnly ? L"Открыть страницу релиза (ручное скачивание)" : L"Скачать обновление");
-                r.value = r.label;
-                g_pageRows.push_back(std::move(r));
+                if (v.downloading) {
+                    PageRow cancel; cancel.type = PageRowType::Button; cancel.action = PageAction::UpdateCancelDownload;
+                    cancel.label = v.cancelRequested ? L"Отмена…" : L"Отменить загрузку";
+                    cancel.value = cancel.label; cancel.danger = true;
+                    g_pageRows.push_back(std::move(cancel));
+                } else {
+                    PageRow r; r.type = PageRowType::Button; r.action = PageAction::UpdateDownload;
+                    r.label = L"Скачать обновление";
+                    r.value = r.label;
+                    g_pageRows.push_back(std::move(r));
+                }
                 PageRow open; open.type = PageRowType::Button; open.action = PageAction::UpdateOpenRelease;
                 open.label = L"Открыть страницу релиза на GitHub"; open.value = open.label;
                 g_pageRows.push_back(std::move(open));
             }
-            if (v.readyToInstall) {
+            if (v.installing) {
+                info(L"Установка: помощник подготовлен, выполняется замена EXE и запуск новой версии…");
+            } else if (v.canInstall && v.readyToInstall) {
                 PageRow r; r.type = PageRowType::Button; r.action = PageAction::UpdateInstall;
                 r.label = L"Установить обновление…"; r.value = r.label;
                 g_pageRows.push_back(std::move(r));
             }
-            info(L"Автоматическая проверка только узнаёт о новой версии и никогда не скачивает и не устанавливает её.\nЗагрузка начинается только по кнопке; установка — только после отдельного подтверждения и проверки SHA-256.");
+            info(L"Автоматическая проверка только узнаёт о новой версии и никогда не скачивает и не устанавливает её.\nЗагрузка начинается только по кнопке в «Загрузки»; установка — только после отдельного подтверждения и проверки SHA-256.");
             break;
         }
         default: break;
@@ -1045,6 +1060,11 @@ inline void HandleGenericClick(int rowIndex, int sub) {
             break;
         case PageAction::UpdateDownload:
             if (g_hooks.updateDownload) g_hooks.updateDownload();
+            BuildPageRows();
+            g_dirty = true;
+            break;
+        case PageAction::UpdateCancelDownload:
+            if (g_hooks.updateCancelDownload) g_hooks.updateCancelDownload();
             BuildPageRows();
             g_dirty = true;
             break;

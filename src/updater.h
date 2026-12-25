@@ -14,6 +14,8 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -21,6 +23,7 @@
 #include <atomic>
 #include <functional>
 #include <cstdio>
+#include <cstdarg>
 #include <ctime>
 #include "wh_compat.h"
 #include "DeskPulseVersion.h"
@@ -34,29 +37,45 @@ namespace DeskPulse::Updater {
 using namespace UpdaterCore;
 
 struct View {
-    std::wstring installed;     // "DeskPulse V.1.1 (1.1.0)"
-    std::wstring lastCheck;     // local date/time or "никогда"
-    std::wstring status;        // one of the six required status strings
+    std::wstring installed;     // "DeskPulse V.1.1.4 (1.1.4)"
+    std::wstring installedPath; // full path of the running working EXE
+    std::wstring lastCheck;     // last successful check local date/time or "никогда"
+    std::wstring lastAttempt;   // last attempt local date/time or "никогда"
+    std::wstring status;        // one of the required status strings
     std::wstring message;       // download/install progress or warning
-    std::wstring releaseLine;   // "v1.1.0 · 20.12.2026 · 2.4 МБ"
+    std::wstring releaseLine;   // "v1.1.4 · 25.12.2026 · 2.4 МБ"
     std::wstring sourceLine;    // "github.com/DeskHunt/DeskPulse (HTTPS)"
     std::wstring hashLine;      // SHA-256 policy state shown to the user
     std::wstring notes;         // short plain-text release notes preview
+    std::wstring targetVersion; // numeric "1.1.4"
+    std::wstring downloadedPath;// verified file in Windows Downloads
+    std::wstring downloadedLine;// path + version + size + SHA-256 summary
+    std::wstring expectedSha;
+    std::wstring workingExePath;// current EXE that the helper replaces
+    std::wstring backupPath;    // backup created before replacing the EXE
+    std::wstring installResult; // last helper result (success/failure/rollback)
+    long long downloadedBytes = 0;
+    long long totalBytes = 0;
+    int downloadPercent = 0;
     bool autoCheck = true;
     bool checking = false;
     bool downloading = false;
+    bool cancelRequested = false;
+    bool installing = false;
     bool hasUpdate = false;
     bool readyToInstall = false;
-    bool manualOnly = false;    // SHA-256 absent: only manual browser download
+    bool manualOnly = false;    // SHA-256 absent: manual browser download only
     bool canCheck = true;
     bool canDownload = false;
     bool canInstall = false;
+    bool canCancelDownload = false;
     bool canOpenRelease = false;
 };
 
 struct State {
     // persisted
-    long long lastCheckUtc = 0;
+    long long lastCheckUtc = 0;     // last successful metadata check
+    long long lastAttemptUtc = 0;   // last attempted check (success or error)
     int lastAutoYm = 0;
     int status = static_cast<int>(CheckStatus::Idle);
     std::string detail;
@@ -66,13 +85,17 @@ struct State {
     std::string expectedSha;
     bool hashConflict = false;
     bool sumsChecked = false;
+    std::wstring lastInstallResult;
     // runtime
     bool initialized = false;
     bool checking = false;
     bool downloading = false;
     bool installing = false;
     bool readyToInstall = false;
+    bool downloadCancelRequested = false;
     int downloadPercent = 0;
+    long long downloadBytes = 0;
+    long long downloadTotal = 0;
     std::wstring downloadedPath;
     std::wstring downloadedSha;
     std::wstring message;
@@ -82,6 +105,7 @@ struct State {
 inline std::mutex g_mutex;
 inline State g_state;
 inline HANDLE g_stopEvent = nullptr;
+inline HANDLE g_downloadCancelEvent = nullptr;
 inline HANDLE g_thread = nullptr;
 inline std::atomic<bool> g_busy{false};
 inline std::function<void()> g_notify;
@@ -99,6 +123,67 @@ inline std::wstring StateFilePath() {
     return base.empty() ? std::wstring() : base + L"\\updater_state.ini";
 }
 inline std::wstring BackupDir() { return UpdateDir() + L"\\backup"; }
+inline std::wstring InstallResultPath() { return UpdateDir() + L"\\last_install_result.ini"; }
+
+// ── bounded updater diagnostics log (no secrets) ───────────────────────────
+inline void UpdateLog(const wchar_t* fmt, ...) {
+    const std::wstring dir = UpdateDir();
+    if (dir.empty()) return;
+    UpdaterWin::EnsureDirectoryTree(dir);
+    const std::wstring path = dir + L"\\updater.log";
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) {
+        const ULONGLONG size = (static_cast<ULONGLONG>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+        if (size > 1024ULL * 1024ULL) {
+            const std::wstring old = path + L".old";
+            DeleteFileW(old.c_str());
+            MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+    wchar_t line[2048] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(line, _countof(line), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t full[2200] = {};
+    swprintf_s(full, L"[%04u-%02u-%02u %02u:%02u:%02u] %ls\r\n", st.wYear, st.wMonth, st.wDay,
+               st.wHour, st.wMinute, st.wSecond, line);
+    const std::string bytes = WideToUtf8(full);
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+        CloseHandle(h);
+    }
+}
+
+inline std::wstring CurrentExePath() {
+    wchar_t buf[32768] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, ARRAYSIZE(buf));
+    if (n == 0 || n >= ARRAYSIZE(buf)) return std::wstring();
+    return std::wstring(buf, n);
+}
+
+inline std::wstring InstalledVersionString() { return DESKPULSE_VERSION_STRING; }
+
+inline std::wstring BackupPathForInstalled() {
+    return BackupDir() + L"\\DeskPulse-" + InstalledVersionString() + L".exe";
+}
+
+// Windows Known Folder API (FOLDERID_Downloads) — never assembled manually.
+inline std::wstring DownloadsDir() {
+    PWSTR path = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, &path)) || !path) {
+        return std::wstring();
+    }
+    std::wstring out(path);
+    CoTaskMemFree(path);
+    while (!out.empty() && (out.back() == L'\\' || out.back() == L'/')) out.pop_back();
+    return out;
+}
 
 inline void Notify() {
     if (g_notify) {
@@ -179,6 +264,8 @@ inline void LoadStateFile() {
     };
     std::lock_guard lock(g_mutex);
     g_state.lastCheckUtc = _atoi64(get("LastCheckUtc").c_str());
+    g_state.lastAttemptUtc = _atoi64(get("LastAttemptUtc").c_str());
+    if (g_state.lastAttemptUtc <= 0) g_state.lastAttemptUtc = g_state.lastCheckUtc;
     g_state.lastAutoYm = atoi(get("LastAutoYm").c_str());
     g_state.status = atoi(get("Status").c_str());
     g_state.detail = get("Detail");
@@ -193,6 +280,7 @@ inline void LoadStateFile() {
     g_state.expectedSha = get("ExpectedSha");
     g_state.hashConflict = get("HashConflict") == "1";
     g_state.sumsChecked = get("SumsChecked") == "1";
+    g_state.lastInstallResult = Utf8ToWide(get("LastInstallResult"));
     g_state.readyToInstall = false;  // a new session requires a fresh explicit download/verify
 }
 
@@ -213,6 +301,7 @@ inline void SaveStateFile() {
         out += "\r\n";
     };
     put("LastCheckUtc", std::to_string(snap.lastCheckUtc));
+    put("LastAttemptUtc", std::to_string(snap.lastAttemptUtc));
     put("LastAutoYm", std::to_string(snap.lastAutoYm));
     put("Status", std::to_string(snap.status));
     put("Detail", snap.detail);
@@ -227,6 +316,7 @@ inline void SaveStateFile() {
     put("ExpectedSha", snap.expectedSha);
     put("HashConflict", snap.hashConflict ? "1" : "0");
     put("SumsChecked", snap.sumsChecked ? "1" : "0");
+    put("LastInstallResult", WideToUtf8(snap.lastInstallResult));
     const std::wstring path = StateFilePath();
     const std::wstring tmp = path + L".tmp";
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -236,6 +326,59 @@ inline void SaveStateFile() {
     CloseHandle(f);
     if (ok && written == out.size()) MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     else DeleteFileW(tmp.c_str());
+}
+
+// Reads the helper's result file (written before the helper exits). The
+// message is shown once in the Updates tab and persisted for later launches.
+inline void LoadInstallResult() {
+    const std::wstring path = InstallResultPath();
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > 64 * 1024) {
+        CloseHandle(f);
+        DeleteFileW(path.c_str());
+        return;
+    }
+    std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD got = 0;
+    const BOOL ok = ReadFile(f, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr);
+    CloseHandle(f);
+    DeleteFileW(path.c_str());
+    if (!ok || got == 0) return;
+    bytes.resize(got);
+    const std::wstring text = Utf8ToWide(bytes);
+    std::map<std::wstring, std::wstring> kv;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        if (nl == std::wstring::npos) nl = text.size();
+        std::wstring line = text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        const size_t eq = line.find(L'=');
+        if (eq != std::wstring::npos && eq > 0) kv[line.substr(0, eq)] = line.substr(eq + 1);
+        pos = nl + 1;
+    }
+    const std::wstring status = kv[L"Status"];
+    const std::wstring message = kv[L"Message"];
+    if (status.empty() && message.empty()) return;
+    const std::wstring backup = kv[L"Backup"];
+    const std::wstring version = kv[L"Version"];
+    std::wstring summary = message;
+    if (summary.empty()) {
+        if (status == L"success") summary = L"Обновление " + (version.empty() ? std::wstring() : version + L" ") + L"установлено и запущено.";
+        else if (status == L"rolled_back") summary = L"Откат: новая версия не запустилась, восстановлена предыдущая.";
+        else summary = L"Установка обновления не выполнена.";
+    }
+    if (!backup.empty() && summary.find(backup) == std::wstring::npos) {
+        summary += L" Резервная копия: " + backup;
+    }
+    {
+        std::lock_guard lock(g_mutex);
+        g_state.lastInstallResult = summary;
+    }
+    UpdateLog(L"Install result loaded: status=%ls message=%ls", status.c_str(), message.c_str());
 }
 
 // ── WinHTTP helpers ─────────────────────────────────────────────────────────
@@ -481,7 +624,6 @@ inline bool DownloadAssetToFile(const std::wstring& url, const std::wstring& des
 }
 
 // ── view / hashing helpers ──────────────────────────────────────────────────
-inline std::wstring InstalledVersionString() { return DESKPULSE_VERSION_STRING; }
 
 inline std::wstring FormatLocalTime(long long utcSeconds) {
     if (utcSeconds <= 0) return L"никогда";
@@ -566,22 +708,31 @@ inline View MakeView() {
     }
     View v;
     v.installed = std::wstring(L"DeskPulse ") + DESKPULSE_RELEASE_NAME + L" (" + DESKPULSE_VERSION_STRING + L")";
+    v.installedPath = CurrentExePath();
+    v.workingExePath = v.installedPath;
+    v.backupPath = BackupPathForInstalled();
     v.lastCheck = FormatLocalTime(s.lastCheckUtc);
+    v.lastAttempt = FormatLocalTime(s.lastAttemptUtc);
     v.status = StatusTextRu(static_cast<CheckStatus>(s.status));
     v.autoCheck = AutoCheckEnabled();
     v.checking = s.checking;
     v.downloading = s.downloading;
+    v.cancelRequested = s.downloadCancelRequested;
+    v.installing = s.installing;
     v.readyToInstall = s.readyToInstall;
     v.message = s.message;
+    v.installResult = s.lastInstallResult;
+    v.downloadedBytes = s.downloadBytes;
+    v.totalBytes = s.downloadTotal > 0 ? s.downloadTotal : s.relAssetSize;
+    v.downloadPercent = s.downloadPercent;
     Version installed;
     ParseVersionNumbers(WideToUtf8(InstalledVersionString()), &installed);
     Version rel;
     const bool releaseParsed = ParseStrictVersion(s.relTag, &rel);
     v.hasUpdate = releaseParsed && IsNewerVersion(rel, installed);
+    if (releaseParsed) v.targetVersion = Utf8ToWide(VersionToString(rel));
     v.canCheck = !s.checking && !s.downloading && !s.installing;
     const bool exeOfficial = IsOfficialReleaseAssetUrl(s.relAssetUrl, kOfficialRepo, s.relTag, kExpectedAssetName);
-    const Asset asset{s.relTag, s.relAssetUrl, s.relDigest, s.relAssetSize};
-    const std::string* sums = s.expectedSha.empty() ? nullptr : &s.expectedSha;
     HashDecision hash;
     if (s.hashConflict) {
         hash.conflict = true;
@@ -589,24 +740,39 @@ inline View MakeView() {
         hash.expectedHex = s.expectedSha;
         hash.source = s.relDigest.empty() ? HashSource::ChecksumFile : HashSource::ReleaseDigest;
     }
-    (void)sums;
     const bool sourceConfirmed = exeOfficial && releaseParsed && s.relAssetSize > 0 && s.relAssetSize <= kMaxExeBytes;
     const PolicyDecision dlPolicy = DecideDownloadPolicy(sourceConfirmed, hash);
     v.manualOnly = dlPolicy == PolicyDecision::ManualDownloadOnly;
-    v.canDownload = v.hasUpdate && v.canCheck && (dlPolicy == PolicyDecision::AllowAutoDownload || dlPolicy == PolicyDecision::ManualDownloadOnly);
-    v.canInstall = v.readyToInstall && s.installing == false;
+    v.canDownload = v.hasUpdate && v.canCheck && dlPolicy == PolicyDecision::AllowAutoDownload;
+    v.canInstall = v.readyToInstall && !s.installing && !s.downloading;
+    v.canCancelDownload = s.downloading;
     v.canOpenRelease = !s.relTag.empty();
     if (v.hasUpdate) {
         v.releaseLine = Utf8ToWide(s.relTag) + L" · " + FormatIsoDate(s.relPublished) + L" · " + FormatSize(s.relAssetSize);
         v.sourceLine = L"github.com/DeskHunt/DeskPulse (HTTPS)";
+        v.expectedSha = Utf8ToWide(s.expectedSha);
         if (s.hashConflict) v.hashLine = L"SHA-256: противоречивые данные релиза — загрузка и установка заблокированы";
         else if (!s.expectedSha.empty()) v.hashLine = L"SHA-256: " + Utf8ToWide(s.expectedSha);
-        else if (s.sumsChecked) v.hashLine = L"SHA-256 не опубликован: только ручное скачивание, без автоматической установки";
+        else if (s.sumsChecked) v.hashLine = L"SHA-256 не опубликован: автоматическая загрузка и установка недоступны, используйте отдельную кнопку страницы релиза";
         else v.hashLine = L"SHA-256: будет проверен после получения данных релиза";
         v.notes = MakeNotesPreview(s.relBody);
     }
+    if (v.readyToInstall && !s.downloadedPath.empty()) {
+        v.downloadedPath = s.downloadedPath;
+        v.downloadedLine = L"Скачано и проверено: " + s.downloadedPath + L"\n" +
+                           L"Версия " + (v.targetVersion.empty() ? Utf8ToWide(s.relTag) : v.targetVersion) +
+                           L" · " + FormatSize(s.relAssetSize) + L" · SHA-256: " +
+                           (s.downloadedSha.empty() ? Utf8ToWide(s.expectedSha) : s.downloadedSha);
+    }
     if (v.downloading) {
-        v.message = L"Загрузка… " + std::to_wstring(s.downloadPercent) + L"%";
+        if (s.downloadCancelRequested) {
+            v.message = L"Отмена загрузки…";
+        } else if (s.downloadTotal > 0) {
+            v.message = L"Загрузка… " + std::to_wstring(s.downloadPercent) + L"% (" +
+                        FormatSize(s.downloadBytes) + L" из " + FormatSize(s.downloadTotal) + L")";
+        } else {
+            v.message = L"Загрузка…";
+        }
     }
     return v;
 }
@@ -668,6 +834,8 @@ inline DWORD WINAPI CheckThreadProc(LPVOID param) {
     work.checking = true;
     work.message.clear();
     work.lastError.clear();
+    UpdateLog(L"Check started: auto=%d installed=%ls api=%ls", autoCheck ? 1 : 0,
+              Utf8ToWide(installedUtf8).c_str(), kReleasesApiUrl);
 
     const HttpResult res = HttpGetUrl(kReleasesApiUrl, 4u * 1024u * 1024u);
     CheckStatus status = CheckStatus::CheckFailed;
@@ -728,10 +896,16 @@ inline DWORD WINAPI CheckThreadProc(LPVOID param) {
             }
         }
     }
+    UpdateLog(L"Check response: ok=%d http=%lu winhttpError=%lu bytes=%zu parsedStatus=%d detail=%hs tag=%hs assetSize=%lld expectedSha=%hs conflict=%d",
+              res.ok ? 1 : 0, res.status, res.winhttpError, res.body.size(), static_cast<int>(status),
+              detail.c_str(), work.relTag.c_str(), work.relAssetSize,
+              work.expectedSha.empty() ? "" : work.expectedSha.c_str(), work.hashConflict ? 1 : 0);
 
     {
         std::lock_guard lock(g_mutex);
         const bool sameRelease = g_state.relTag == work.relTag;
+        const long long now = static_cast<long long>(time(nullptr));
+        const bool checkSucceeded = status == CheckStatus::UpdateAvailable || status == CheckStatus::UpToDate;
         g_state.relTag = work.relTag;
         g_state.relName = work.relName;
         g_state.relPublished = work.relPublished;
@@ -745,7 +919,8 @@ inline DWORD WINAPI CheckThreadProc(LPVOID param) {
         g_state.sumsChecked = work.sumsChecked;
         g_state.status = static_cast<int>(status);
         g_state.detail = detail;
-        g_state.lastCheckUtc = static_cast<long long>(time(nullptr));
+        g_state.lastAttemptUtc = now;
+        if (checkSucceeded) g_state.lastCheckUtc = now;
         if (autoCheck) g_state.lastAutoYm = CurrentYearMonth();
         // A fresh check invalidates any previously downloaded file for an older tag.
         if (!sameRelease) {
@@ -759,10 +934,18 @@ inline DWORD WINAPI CheckThreadProc(LPVOID param) {
             const bool blockedBySource = !IsOfficialReleaseAssetUrl(g_state.relAssetUrl, kOfficialRepo, g_state.relTag, kExpectedAssetName);
             if (blockedBySource) g_state.message = L"Источник обновления не подтверждён — загрузка заблокирована.";
             else if (g_state.hashConflict) g_state.message = L"Данные SHA-256 противоречивы — загрузка и установка заблокированы.";
-            else if (g_state.expectedSha.empty()) g_state.message = L"SHA-256 не опубликован: доступно только ручное скачивание с GitHub, автоматическая установка недоступна.";
-            else g_state.message = L"Перед загрузкой будет показан источник и SHA-256. Загрузка начнётся только по нажатию «Скачать».";
+            else if (g_state.expectedSha.empty()) g_state.message = L"SHA-256 не опубликован: автоматическая загрузка и установка недоступны. Откройте страницу релиза отдельной кнопкой.";
+            else g_state.message = L"Доступна версия " + Utf8ToWide(g_state.relTag) + L". Нажмите «Скачать обновление» — файл будет сохранён в «Загрузки» и проверен по SHA-256.";
+        } else if (status == CheckStatus::UpToDate) {
+            g_state.message = L"Проверка завершена: установлена последняя версия.";
+        } else if (status == CheckStatus::Offline) {
+            g_state.message = L"Нет подключения к интернету. Проверьте соединение и повторите проверку.";
+        } else {
+            g_state.message = L"Не удалось получить сведения о релизе с GitHub. Подробности в журнале обновлений.";
         }
     }
+    UpdateLog(L"Check finished: status=%ls detail=%hs lastAttemptUtc=%lld",
+              StatusTextRu(status), detail.c_str(), static_cast<long long>(time(nullptr)));
     SaveStateFile();
     g_busy.store(false);
     Notify();
@@ -778,32 +961,39 @@ inline bool ReverifyDownloadedFile(const std::wstring& path, const std::string& 
     }
     const ULONGLONG size = (static_cast<ULONGLONG>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
     if (size == 0 || size > static_cast<ULONGLONG>(kMaxExeBytes) || (expectedSize > 0 && size != static_cast<ULONGLONG>(expectedSize))) {
+        UpdateLog(L"Verify failed: size actual=%llu expected=%lld file=%ls", size, expectedSize, path.c_str());
         if (error) *error = L"Размер загруженного файла не совпадает с ожидаемым";
         return false;
     }
     std::string actual;
     std::wstring why;
     if (!UpdaterWin::Sha256FileHex(path, &actual, &why)) {
+        UpdateLog(L"Verify failed: SHA-256 computation error=%ls file=%ls", why.c_str(), path.c_str());
         if (error) *error = L"Не удалось вычислить SHA-256 загруженного файла";
         return false;
     }
     if (actual != expectedSha) {
+        UpdateLog(L"Verify failed: SHA-256 actual=%hs expected=%hs file=%ls size=%llu", actual.c_str(), expectedSha.c_str(), path.c_str(), size);
         if (error) *error = L"Хеш SHA-256 не совпадает — установка заблокирована, временный файл удалён";
         return false;
     }
     if (!UpdaterWin::VerifyPeFileX64(path, &why)) {
+        UpdateLog(L"Verify failed: PE check=%ls file=%ls", why.c_str(), path.c_str());
         if (error) *error = L"Файл не является x64 PE-приложением: " + why;
         return false;
     }
     Version want;
     if (!ParseStrictVersion(relTag, &want)) {
+        UpdateLog(L"Verify failed: invalid release tag=%hs", relTag.c_str());
         if (error) *error = L"Некорректная версия релиза";
         return false;
     }
     if (!UpdaterWin::VerifyProductAndVersion(path, VersionToString(want), &why)) {
+        UpdateLog(L"Verify failed: product/version check=%ls file=%ls expected=%ls", why.c_str(), path.c_str(), Utf8ToWide(VersionToString(want)).c_str());
         if (error) *error = L"Проверка продукта/версии не пройдена: " + why;
         return false;
     }
+    UpdateLog(L"Verify ok: file=%ls size=%llu sha256=%hs version=%ls", path.c_str(), size, actual.c_str(), Utf8ToWide(VersionToString(want)).c_str());
     return true;
 }
 
@@ -813,6 +1003,22 @@ inline DWORD WINAPI DownloadThreadProc(LPVOID) {
         std::lock_guard lock(g_mutex);
         work = g_state;
     }
+    auto failDownload = [&](const std::wstring& message) {
+        {
+            std::lock_guard lock(g_mutex);
+            g_state.downloading = false;
+            g_state.downloadCancelRequested = false;
+            g_state.readyToInstall = false;
+            g_state.downloadedPath.clear();
+            g_state.downloadedSha.clear();
+            g_state.message = message;
+        }
+        UpdateLog(L"Download failed: %ls", message.c_str());
+        SaveStateFile();
+        g_busy.store(false);
+        Notify();
+    };
+
     std::wstring error;
     const Asset asset{work.relTag, work.relAssetUrl, work.relDigest, work.relAssetSize};
     const bool official = IsOfficialReleaseAssetUrl(asset.url, kOfficialRepo, work.relTag, kExpectedAssetName);
@@ -825,97 +1031,140 @@ inline DWORD WINAPI DownloadThreadProc(LPVOID) {
     }
     const PolicyDecision policy = DecideDownloadPolicy(official, hash);
     if (policy != PolicyDecision::AllowAutoDownload) {
-        {
-            std::lock_guard lock(g_mutex);
-            g_state.downloading = false;
-            g_state.message = policy == PolicyDecision::ManualDownloadOnly
-                ? L"SHA-256 не опубликован: автоматическая загрузка запрещена. Страница релиза открыта для ручного скачивания."
-                : (policy == PolicyDecision::BlockConflict
-                       ? L"Данные SHA-256 противоречивы — загрузка заблокирована."
-                       : L"Источник обновления не подтверждён — загрузка заблокирована.");
-        }
-        SaveStateFile();
-        g_busy.store(false);
-        Notify();
+        failDownload(policy == PolicyDecision::ManualDownloadOnly
+                         ? L"SHA-256 не опубликован: автоматическая загрузка недоступна. Откройте страницу релиза отдельной кнопкой."
+                         : (policy == PolicyDecision::BlockConflict
+                                ? L"Данные SHA-256 противоречивы — загрузка заблокирована."
+                                : L"Источник обновления не подтверждён — загрузка заблокирована."));
         return 0;
     }
-    const std::wstring dir = UpdateDir();
-    UpdaterWin::EnsureDirectoryTree(dir);
-    const std::wstring dest = dir + L"\\DeskPulse-" + Utf8ToWide(work.relTag) + L".download.exe";
-    DeleteFileW(dest.c_str());
+    const std::string fileNameUtf8 = UpdateDownloadFileName(work.relTag);
+    if (fileNameUtf8.empty()) {
+        failDownload(L"Некорректная версия релиза для имени файла.");
+        return 0;
+    }
+    const std::wstring downloads = DownloadsDir();
+    if (downloads.empty()) {
+        failDownload(L"Не удалось определить папку «Загрузки» Windows.");
+        return 0;
+    }
+    UpdaterWin::EnsureDirectoryTree(downloads);
+    const std::wstring finalPath = downloads + L"\\" + Utf8ToWide(fileNameUtf8);
+    const std::wstring partPath = finalPath + L".part";
+    UpdateLog(L"Download begin: url=%ls target=%ls expectedSize=%lld expectedSha=%hs",
+              Utf8ToWide(asset.url).c_str(), finalPath.c_str(), work.relAssetSize, hash.expectedHex.c_str());
+
+    // Re-download safety: a matching verified file in Downloads is reused;
+    // an existing invalid file with our exact name is removed (quarantined by
+    // deletion) before creating the temporary partial file.
+    if (UpdaterWin::PathExists(finalPath)) {
+        std::wstring existingError;
+        if (ReverifyDownloadedFile(finalPath, hash.expectedHex, work.relTag, work.relAssetSize, &existingError)) {
+            {
+                std::lock_guard lock(g_mutex);
+                g_state.downloading = false;
+                g_state.downloadCancelRequested = false;
+                g_state.readyToInstall = true;
+                g_state.downloadedPath = finalPath;
+                g_state.downloadedSha = Utf8ToWide(hash.expectedHex);
+                g_state.downloadPercent = 100;
+                g_state.downloadBytes = work.relAssetSize;
+                g_state.downloadTotal = work.relAssetSize;
+                g_state.message = L"Обновление уже скачано и проверено: " + finalPath +
+                                  L" · версия " + Utf8ToWide(work.relTag) + L" · " + FormatSize(work.relAssetSize) +
+                                  L" · SHA-256: " + Utf8ToWide(hash.expectedHex) +
+                                  L". Установка начнётся только после подтверждения.";
+            }
+            UpdateLog(L"Download reused existing verified file: %ls", finalPath.c_str());
+            SaveStateFile();
+            g_busy.store(false);
+            Notify();
+            return 0;
+        }
+        UpdateLog(L"Existing file failed verification (%ls); removing invalid file: %ls",
+                  existingError.c_str(), finalPath.c_str());
+        DeleteFileW(finalPath.c_str());
+    }
+    DeleteFileW(partPath.c_str());
     // Disk-space guard: need the file plus ~20 MB headroom for the backup.
     ULARGE_INTEGER freeBytes{};
-    if (!GetDiskFreeSpaceExW(dir.c_str(), &freeBytes, nullptr, nullptr) ||
+    if (!GetDiskFreeSpaceExW(downloads.c_str(), &freeBytes, nullptr, nullptr) ||
         freeBytes.QuadPart < static_cast<ULONGLONG>(work.relAssetSize) + 20ULL * 1024ULL * 1024ULL) {
-        {
-            std::lock_guard lock(g_mutex);
-            g_state.downloading = false;
-            g_state.message = L"Недостаточно места на диске для загрузки и резервной копии.";
-        }
-        g_busy.store(false);
-        Notify();
+        failDownload(L"Недостаточно места на диске для загрузки и резервной копии.");
         return 0;
     }
     long long lastReported = -1;
-    long long lastBytes = 0;
     auto progress = [&](long long done, long long total) {
-        if (total <= 0) return;
-        const int pct = static_cast<int>((done * 100) / total);
+        const long long effectiveTotal = total > 0 ? total : work.relAssetSize;
+        if (effectiveTotal <= 0) return;
+        const int pct = static_cast<int>((done * 100) / effectiveTotal);
         const ULONGLONG now = GetTickCount64();
         static ULONGLONG lastTick = 0;
-        if (pct == lastReported || (now - lastTick < 120 && done != total)) return;
+        if (pct == lastReported && now - lastTick < 120 && done != effectiveTotal) return;
+        if (now - lastTick < 120 && done != effectiveTotal && pct != 100) return;
         lastReported = pct;
         lastTick = now;
-        lastBytes = done;
         {
             std::lock_guard lock(g_mutex);
-            g_state.downloadPercent = pct;
-            g_state.message = L"Загрузка… " + std::to_wstring(pct) + L"% (" + FormatSize(done) + L" из " + FormatSize(total) + L")";
+            g_state.downloadBytes = done;
+            g_state.downloadTotal = effectiveTotal;
+            g_state.downloadPercent = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+            g_state.message = L"Загрузка… " + std::to_wstring(g_state.downloadPercent) + L"% (" +
+                              FormatSize(done) + L" из " + FormatSize(effectiveTotal) + L")";
         }
         Notify();
     };
-    (void)lastBytes;
     DWORD winhttpErr = 0, httpStatus = 0;
-    const bool downloaded = DownloadAssetToFile(Utf8ToWide(asset.url), dest, work.relAssetSize, g_stopEvent, progress,
-                                                &winhttpErr, &httpStatus, &error);
+    const bool downloaded = DownloadAssetToFile(Utf8ToWide(asset.url), partPath, work.relAssetSize,
+                                                g_downloadCancelEvent, progress, &winhttpErr, &httpStatus, &error);
+    const bool cancelled = g_downloadCancelEvent && WaitForSingleObject(g_downloadCancelEvent, 0) == WAIT_OBJECT_0;
+    UpdateLog(L"Download network finished: ok=%d cancelled=%d httpStatus=%lu winhttpError=%lu error=%ls",
+              downloaded ? 1 : 0, cancelled ? 1 : 0, httpStatus, winhttpErr, error.c_str());
     if (!downloaded) {
-        bool offline = IsConnectivityError(winhttpErr);
-        {
-            std::lock_guard lock(g_mutex);
-            g_state.downloading = false;
-            g_state.message = offline ? L"Загрузка не удалась: нет подключения к интернету."
-                                      : (L"Загрузка не удалась: " + (error.empty() ? L"ошибка сети" : error));
-        }
-        g_busy.store(false);
-        Notify();
+        DeleteFileW(partPath.c_str());
+        const bool offline = IsConnectivityError(winhttpErr);
+        failDownload(cancelled ? L"Загрузка отменена. Частичный файл удалён."
+                               : (offline ? L"Загрузка не удалась: нет подключения к интернету."
+                                          : L"Загрузка не удалась: " + (error.empty() ? L"ошибка сети" : error)));
         return 0;
     }
-    // Verify size, SHA-256, x64 PE, product and version.
+    // Verify the temporary file (size, SHA-256, x64 PE, product/version) before
+    // it becomes the visible final file in Downloads.
     std::wstring verifyError;
-    if (!ReverifyDownloadedFile(dest, hash.expectedHex, work.relTag, work.relAssetSize, &verifyError)) {
-        DeleteFileW(dest.c_str());  // mismatch/malformed -> temp file is always removed
-        {
-            std::lock_guard lock(g_mutex);
-            g_state.downloading = false;
-            g_state.readyToInstall = false;
-            g_state.downloadedPath.clear();
-            g_state.downloadedSha.clear();
-            g_state.message = verifyError;
-        }
-        SaveStateFile();
-        g_busy.store(false);
-        Notify();
+    if (!ReverifyDownloadedFile(partPath, hash.expectedHex, work.relTag, work.relAssetSize, &verifyError)) {
+        DeleteFileW(partPath.c_str());
+        failDownload(verifyError + L". Временный файл удалён.");
+        return 0;
+    }
+    if (!MoveFileExW(partPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD e = GetLastError();
+        DeleteFileW(partPath.c_str());
+        failDownload(L"Не удалось сохранить проверенный файл в «Загрузки» (ошибка " + std::to_wstring(e) + L").");
+        return 0;
+    }
+    std::wstring finalCheckError;
+    if (!ReverifyDownloadedFile(finalPath, hash.expectedHex, work.relTag, work.relAssetSize, &finalCheckError)) {
+        DeleteFileW(finalPath.c_str());
+        failDownload(finalCheckError + L". Файл удалён из «Загрузок».");
         return 0;
     }
     {
         std::lock_guard lock(g_mutex);
         g_state.downloading = false;
+        g_state.downloadCancelRequested = false;
         g_state.readyToInstall = true;
-        g_state.downloadedPath = dest;
+        g_state.downloadedPath = finalPath;
         g_state.downloadedSha = Utf8ToWide(hash.expectedHex);
-        g_state.message = L"Файл загружен и проверен: SHA-256 подтверждён, x64 PE, DeskPulse " +
-                          Utf8ToWide(work.relTag) + L". Установка начнётся только после подтверждения.";
+        g_state.downloadPercent = 100;
+        g_state.downloadBytes = work.relAssetSize;
+        g_state.downloadTotal = work.relAssetSize;
+        g_state.message = L"Обновление скачано и проверено: " + finalPath +
+                          L" · версия " + Utf8ToWide(work.relTag) + L" · " + FormatSize(work.relAssetSize) +
+                          L" · SHA-256: " + Utf8ToWide(hash.expectedHex) +
+                          L". Установка начнётся только после подтверждения.";
     }
+    UpdateLog(L"Download verified and saved: path=%ls size=%lld sha256=%hs version=%ls",
+              finalPath.c_str(), work.relAssetSize, hash.expectedHex.c_str(), Utf8ToWide(work.relTag).c_str());
     SaveStateFile();
     g_busy.store(false);
     Notify();
@@ -945,6 +1194,7 @@ inline void Init(std::function<void()> notify, std::function<void()> exitForUpda
     g_notify = std::move(notify);
     g_exitForUpdate = std::move(exitForUpdate);
     if (!g_stopEvent) g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_downloadCancelEvent) g_downloadCancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     bool load = false;
     {
         std::lock_guard lock(g_mutex);
@@ -953,8 +1203,23 @@ inline void Init(std::function<void()> notify, std::function<void()> exitForUpda
     }
     if (load) {
         LoadStateFile();
+        LoadInstallResult();
+        {
+            // After installing the downloaded release, the persisted check
+            // result can describe that same release as "available". Reconcile
+            // it with the actual running EXE version on startup.
+            std::lock_guard lock(g_mutex);
+            Version installed, rel;
+            ParseVersionNumbers(WideToUtf8(InstalledVersionString()), &installed);
+            if (ParseStrictVersion(g_state.relTag, &rel) && !IsNewerVersion(rel, installed) &&
+                g_state.status == static_cast<int>(CheckStatus::UpdateAvailable)) {
+                g_state.status = static_cast<int>(CheckStatus::UpToDate);
+                g_state.detail = g_state.relTag;
+            }
+        }
+        SaveStateFile();
         // Remove stale partial downloads from an earlier session; readyToInstall
-        // is always false after a restart.
+        // is always false after a restart. The verified file in Downloads stays.
         WIN32_FIND_DATAW fd{};
         HANDLE find = FindFirstFileW((UpdateDir() + L"\\*.download.exe").c_str(), &fd);
         if (find != INVALID_HANDLE_VALUE) {
@@ -965,10 +1230,24 @@ inline void Init(std::function<void()> notify, std::function<void()> exitForUpda
             } while (FindNextFileW(find, &fd));
             FindClose(find);
         }
+        const std::wstring downloads = DownloadsDir();
+        if (!downloads.empty()) {
+            WIN32_FIND_DATAW dfd{};
+            HANDLE df = FindFirstFileW((downloads + L"\\DeskPulse-*.exe.part").c_str(), &dfd);
+            if (df != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(dfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                        DeleteFileW((downloads + L"\\" + dfd.cFileName).c_str());
+                    }
+                } while (FindNextFileW(df, &dfd));
+                FindClose(df);
+            }
+        }
     }
 }
 
 inline void Shutdown() {
+    if (g_downloadCancelEvent) SetEvent(g_downloadCancelEvent);
     if (g_stopEvent) SetEvent(g_stopEvent);
     if (g_thread) {
         WaitForSingleObject(g_thread, 5000);
@@ -978,6 +1257,10 @@ inline void Shutdown() {
     if (g_stopEvent) {
         CloseHandle(g_stopEvent);
         g_stopEvent = nullptr;
+    }
+    if (g_downloadCancelEvent) {
+        CloseHandle(g_downloadCancelEvent);
+        g_downloadCancelEvent = nullptr;
     }
 }
 
@@ -1033,9 +1316,10 @@ inline void OpenReleasePage() {
     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-// Explicit user action "Скачать". Starts the background download only when the
-// source is confirmed and SHA-256 metadata is present; otherwise opens the
-// official release page for manual download with a warning.
+// Explicit user action "Скачать". Saves the official release EXE into the
+// Windows Downloads Known Folder, verifies it and only then allows install.
+// A release without trusted SHA-256 metadata is blocked here; the separate
+// "Открыть страницу релиза" button is the only place that opens GitHub.
 inline bool RequestDownload() {
     State s;
     {
@@ -1044,8 +1328,20 @@ inline bool RequestDownload() {
     }
     Version installed, rel;
     ParseVersionNumbers(WideToUtf8(InstalledVersionString()), &installed);
-    if (!ParseStrictVersion(s.relTag, &rel) || !IsNewerVersion(rel, installed)) return false;
-    if (g_busy.load()) return false;
+    if (!ParseStrictVersion(s.relTag, &rel) || !IsNewerVersion(rel, installed)) {
+        std::lock_guard lock(g_mutex);
+        g_state.message = L"Нет доступного обновления для загрузки.";
+        Notify();
+        return false;
+    }
+    if (g_busy.load()) {
+        {
+            std::lock_guard lock(g_mutex);
+            if (!g_state.downloading) g_state.message = L"Дождитесь завершения текущей операции.";
+        }
+        Notify();
+        return false;
+    }
     const bool official = IsOfficialReleaseAssetUrl(s.relAssetUrl, kOfficialRepo, s.relTag, kExpectedAssetName) &&
                           s.relAssetSize > 0 && s.relAssetSize <= kMaxExeBytes;
     HashDecision hash;
@@ -1058,9 +1354,9 @@ inline bool RequestDownload() {
     if (policy == PolicyDecision::ManualDownloadOnly) {
         {
             std::lock_guard lock(g_mutex);
-            g_state.message = L"SHA-256 не опубликован: автоматическая загрузка и установка запрещены. Открыта страница релиза для ручного скачивания — проверьте файл самостоятельно.";
+            g_state.message = L"SHA-256 не опубликован: автоматическая загрузка и установка недоступны. Откройте страницу релиза отдельной кнопкой и скачайте файл вручную.";
         }
-        OpenReleasePage();
+        UpdateLog(L"Download blocked: no trusted SHA-256 metadata for %hs", s.relTag.c_str());
         Notify();
         return false;
     }
@@ -1071,43 +1367,82 @@ inline bool RequestDownload() {
                 ? L"Данные SHA-256 противоречивы — загрузка заблокирована."
                 : L"Источник обновления не подтверждён — загрузка заблокирована.";
         }
+        UpdateLog(L"Download blocked: policy=%d tag=%hs", static_cast<int>(policy), s.relTag.c_str());
         Notify();
         return false;
     }
     {
         std::lock_guard lock(g_mutex);
         g_state.downloading = true;
+        g_state.downloadCancelRequested = false;
         g_state.downloadPercent = 0;
+        g_state.downloadBytes = 0;
+        g_state.downloadTotal = s.relAssetSize;
         g_state.readyToInstall = false;
+        g_state.downloadedPath.clear();
+        g_state.downloadedSha.clear();
         g_state.message = L"Подготовка загрузки…";
     }
+    if (g_downloadCancelEvent) ResetEvent(g_downloadCancelEvent);
     if (!StartWorker(DownloadThreadProc, nullptr)) {
-        std::lock_guard lock(g_mutex);
-        g_state.downloading = false;
-        g_state.message = L"Не удалось запустить загрузку.";
+        {
+            std::lock_guard lock(g_mutex);
+            g_state.downloading = false;
+            g_state.message = L"Не удалось запустить загрузку.";
+        }
         Notify();
         return false;
     }
+    UpdateLog(L"Download requested: tag=%hs url=%ls", s.relTag.c_str(), Utf8ToWide(s.relAssetUrl).c_str());
+    Notify();
+    return true;
+}
+
+inline bool RequestCancelDownload() {
+    bool downloading = false;
+    {
+        std::lock_guard lock(g_mutex);
+        downloading = g_state.downloading;
+        if (downloading) {
+            g_state.downloadCancelRequested = true;
+            g_state.message = L"Отмена загрузки…";
+        }
+    }
+    if (!downloading) return false;
+    if (g_downloadCancelEvent) SetEvent(g_downloadCancelEvent);
+    UpdateLog(L"Download cancel requested");
     Notify();
     return true;
 }
 
 // Re-verifies the downloaded file and launches the temporary helper. The UI
-// must already have obtained explicit confirmation from the user.
+// must already have obtained explicit confirmation from the user. The current
+// process is asked to exit only after the helper has signalled that its
+// arguments were validated and it is ready to wait for DeskPulse to close.
 inline bool RequestInstall(std::wstring* error) {
+    auto fail = [&](const std::wstring& msg) {
+        UpdateLog(L"Install rejected: %ls", msg.c_str());
+        if (error) *error = msg;
+        {
+            std::lock_guard lock(g_mutex);
+            g_state.installing = false;
+            g_state.message = msg;
+        }
+        Notify();
+        return false;
+    };
     State s;
     {
         std::lock_guard lock(g_mutex);
         s = g_state;
     }
+    if (s.installing) return fail(L"Установка уже запущена.");
     if (!s.readyToInstall || s.downloadedPath.empty() || s.expectedSha.empty() || g_busy.load()) {
-        if (error) *error = L"Нет проверенного файла обновления для установки.";
-        return false;
+        return fail(L"Нет проверенного файла обновления для установки.");
     }
-    if (s.installing) {
-        if (error) *error = L"Установка уже запущена.";
-        return false;
-    }
+    Version rel;
+    if (!ParseStrictVersion(s.relTag, &rel)) return fail(L"Некорректная версия релиза.");
+    const std::string numericVersion = VersionToString(rel);
     std::wstring verifyError;
     if (!ReverifyDownloadedFile(s.downloadedPath, s.expectedSha, s.relTag, s.relAssetSize, &verifyError)) {
         DeleteFileW(s.downloadedPath.c_str());
@@ -1115,57 +1450,60 @@ inline bool RequestInstall(std::wstring* error) {
             std::lock_guard lock(g_mutex);
             g_state.readyToInstall = false;
             g_state.downloadedPath.clear();
+            g_state.downloadedSha.clear();
             g_state.message = verifyError;
         }
-        Notify();
-        if (error) *error = verifyError;
-        return false;
+        return fail(verifyError);
     }
+    UpdateLog(L"Install pre-check passed: file=%ls version=%hs sha256=%hs size=%lld",
+              s.downloadedPath.c_str(), numericVersion.c_str(), s.expectedSha.c_str(), s.relAssetSize);
+
     // Extract the embedded helper to %TEMP%\DeskPulseUpdate\<pid>\.
     HMODULE self = GetModuleHandleW(nullptr);
     HRSRC res = FindResourceW(self, MAKEINTRESOURCEW(IDR_UPDATER_HELPER), RT_RCDATA);
     HGLOBAL loaded = res ? LoadResource(self, res) : nullptr;
     const void* bytes = loaded ? LockResource(loaded) : nullptr;
     const DWORD size = res ? SizeofResource(self, res) : 0;
-    if (!bytes || size < 1024) {
-        if (error) *error = L"Встроенный помощник установки не найден в сборке.";
-        return false;
-    }
+    if (!bytes || size < 1024) return fail(L"Встроенный помощник установки не найден в сборке.");
     wchar_t tempBase[MAX_PATH] = {};
-    if (GetTempPathW(MAX_PATH, tempBase) == 0) {
-        if (error) *error = L"Не удалось определить папку TEMP.";
-        return false;
-    }
+    if (GetTempPathW(MAX_PATH, tempBase) == 0) return fail(L"Не удалось определить папку TEMP.");
     const std::wstring helperDir = std::wstring(tempBase) + L"DeskPulseUpdate\\" + std::to_wstring(GetCurrentProcessId());
     UpdaterWin::EnsureDirectoryTree(helperDir);
     const std::wstring helperPath = helperDir + L"\\DeskPulseUpdater.exe";
     HANDLE hf = CreateFileW(helperPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) {
-        if (error) *error = L"Не удалось записать помощник установки (нет прав или места на диске).";
-        return false;
+        return fail(L"Не удалось записать помощник установки (нет прав или места на диске).");
     }
     DWORD written = 0;
     const BOOL wrote = WriteFile(hf, bytes, size, &written, nullptr);
     CloseHandle(hf);
     if (!wrote || written != size) {
         DeleteFileW(helperPath.c_str());
-        if (error) *error = L"Не удалось записать помощник установки.";
-        return false;
+        return fail(L"Не удалось записать помощник установки.");
     }
-    wchar_t exePath[MAX_PATH] = {};
-    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    if (exeLen == 0 || exeLen >= MAX_PATH) {
-        if (error) *error = L"Не удалось определить путь к исполняемому файлу.";
-        return false;
+    const std::wstring target = CurrentExePath();
+    if (target.empty()) {
+        DeleteFileW(helperPath.c_str());
+        return fail(L"Не удалось определить путь к исполняемому файлу.");
     }
-    const std::wstring target(exePath, exeLen);
-    const std::wstring backup = BackupDir() + L"\\DeskPulse-" + InstalledVersionString() + L".exe";
+    const std::wstring backup = BackupPathForInstalled();
     const std::wstring logPath = UpdateDir() + L"\\install.log";
+    const std::wstring resultPath = InstallResultPath();
+    UpdaterWin::EnsureDirectoryTree(UpdateDir());
     UpdaterWin::EnsureDirectoryTree(BackupDir());
+    const std::wstring readyName = L"Local\\DeskPulseUpdaterHelperReady-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, readyName.c_str());
+    if (!readyEvent) {
+        const DWORD e = GetLastError();
+        DeleteFileW(helperPath.c_str());
+        return fail(L"Не удалось создать событие готовности помощника (" + std::to_wstring(e) + L").");
+    }
     std::wstring cmd = L"\"" + helperPath + L"\" --pid " + std::to_wstring(GetCurrentProcessId()) +
                        L" --target \"" + target + L"\" --source \"" + s.downloadedPath + L"\" --backup \"" + backup +
-                       L"\" --sha256 " + Utf8ToWide(s.expectedSha) + L" --version " + Utf8ToWide(s.relTag) +
-                       L" --log \"" + logPath + L"\"";
+                       L"\" --sha256 " + Utf8ToWide(s.expectedSha) + L" --version " + Utf8ToWide(numericVersion) +
+                       L" --size " + std::to_wstring(s.relAssetSize) +
+                       L" --log \"" + logPath + L"\" --result \"" + resultPath + L"\" --ready \"" + readyName + L"\"";
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(L'\0');
     STARTUPINFOW si{};
@@ -1173,20 +1511,53 @@ inline bool RequestInstall(std::wstring* error) {
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(helperPath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr,
                         helperDir.c_str(), &si, &pi)) {
-        if (error) *error = L"Не удалось запустить помощник установки (" + std::to_wstring(GetLastError()) + L").";
+        const DWORD e = GetLastError();
+        CloseHandle(readyEvent);
         DeleteFileW(helperPath.c_str());
-        return false;
+        return fail(L"Не удалось запустить помощник установки (" + std::to_wstring(e) + L").");
     }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    UpdateLog(L"Helper process created: pid=%lu helper=%ls (waiting for ready event)", pi.dwProcessId, helperPath.c_str());
     {
         std::lock_guard lock(g_mutex);
         g_state.installing = true;
-        g_state.message = L"Установка: DeskPulse закрывается, помощник заменит EXE и перезапустит приложение…";
+        g_state.message = L"Подготовка помощника установки…";
     }
     Notify();
-    // Ask the application to exit cleanly; the helper waits for every
-    // DeskPulse.exe process to end, then swaps the file.
+    HANDLE waits[2] = {pi.hProcess, readyEvent};
+    const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
+    const bool ready = wr == WAIT_OBJECT_0 + 1 && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT;
+    if (!ready) {
+        DWORD exitCode = 0;
+        if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &exitCode);
+        if (wr == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 99);
+            WaitForSingleObject(pi.hProcess, 2000);
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(readyEvent);
+        DeleteFileW(helperPath.c_str());
+        std::wstring msg = wr == WAIT_OBJECT_0
+            ? L"Помощник установки завершился до подтверждения готовности (код " + std::to_wstring(exitCode) + L")."
+            : (wr == WAIT_TIMEOUT ? L"Помощник установки не подтвердил готовность за 5 секунд."
+                                  : L"Ожидание готовности помощника установки завершилось ошибкой.");
+        UpdateLog(L"Helper not ready: wait=%lu exitCode=%lu helper=%ls", wr, exitCode, helperPath.c_str());
+        return fail(msg + L" Текущая версия не закрыта.");
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(readyEvent);
+    {
+        std::lock_guard lock(g_mutex);
+        g_state.installing = true;
+        g_state.message = L"Установка: помощник готов, DeskPulse закрывается, затем будет запущена новая версия…";
+    }
+    UpdateLog(L"Install prepared: helperPid=%lu target=%ls source=%ls backup=%ls version=%hs sha256=%hs",
+              pi.dwProcessId, target.c_str(), s.downloadedPath.c_str(), backup.c_str(),
+              numericVersion.c_str(), s.expectedSha.c_str());
+    Notify();
+    // Ask the application to exit cleanly only after the helper is ready; the
+    // helper waits for every DeskPulse.exe process to end, then swaps the file.
     if (g_exitForUpdate) g_exitForUpdate();
     return true;
 }

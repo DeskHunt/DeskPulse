@@ -138,8 +138,10 @@ inline bool ReadFileVersionInfo(const std::wstring& path, FileVersionInfo* out) 
 // expected version (major.minor.patch; the 4th component is ignored).
 inline bool VerifyProductAndVersion(const std::wstring& path, const std::string& expectedVersion,
                                     std::wstring* reason = nullptr) {
+    std::string version = expectedVersion;
+    if (!version.empty() && version[0] == 'v') version.erase(0, 1);
     UpdaterCore::Version want;
-    if (!UpdaterCore::ParseVersionNumbers(expectedVersion, &want)) {
+    if (!UpdaterCore::ParseVersionNumbers(version, &want)) {
         if (reason) *reason = L"bad expected version";
         return false;
     }

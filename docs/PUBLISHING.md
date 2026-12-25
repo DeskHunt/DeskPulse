@@ -1,10 +1,10 @@
-# Подготовка и публикация релиза DeskPulse V.1.1.3
+# Подготовка и публикация релиза DeskPulse V.1.1.4
 
 ## Публичный релиз
 
 Репозиторий проекта: <https://github.com/DeskHunt/DeskPulse>  
-Релиз: **DeskPulse 1.1.3**, техническая версия **`1.1.3`**, тег **`v1.1.3`**  
-Страница: <https://github.com/DeskHunt/DeskPulse/releases/tag/v1.1.3>
+Релиз: **DeskPulse 1.1.4**, техническая версия **`1.1.4`**, тег **`v1.1.4`**  
+Страница: <https://github.com/DeskHunt/DeskPulse/releases/tag/v1.1.4>
 
 Новый релиз публикуется только после отдельного подтверждения пользователя.
 Пуш тега **никогда** не публикует релиз автоматически: workflow
@@ -28,29 +28,30 @@ Workflow публикации проверяет, что тег указывае
 создаются и не перемещаются автоматически.
 
 Релиз 1.1.3 опубликован 25.12.2026 после явного подтверждения пользователя.
+Релиз 1.1.4 опубликован 26.12.2026 после явного подтверждения пользователя.
 
 ## Версия и продуктовые имена
 
 Единый источник истины — `CMakeLists.txt`:
 
-- `project(DeskPulse VERSION 1.1.3)` — техническая версия;
-- `DESKPULSE_RELEASE_NAME "V.1.1.3"` — публичная метка `DeskPulse V.1.1.3`;
+- `project(DeskPulse VERSION 1.1.4)` — техническая версия;
+- `DESKPULSE_RELEASE_NAME "V.1.1.4"` — публичная метка `DeskPulse V.1.1.4`;
 - `DESKPULSE_OFFICIAL_REPO "DeskHunt/DeskPulse"` — официальный репозиторий
   для встроенного обновления;
 - `resources/DeskPulseVersion.h.in` → `build/DeskPulseVersion.h`:
   `DESKPULSE_PRODUCT_NAME`, `DESKPULSE_RELEASE_NAME`,
-  `DESKPULSE_VERSION_STRING` (`1.1.3`), `DESKPULSE_VERSION_MAJOR/MINOR/PATCH`,
-  `DESKPULSE_TAG` (`v1.1.3`), `DESKPULSE_OFFICIAL_REPO`;
-- `resources/DeskPulse.rc.in` → `VERSIONINFO`: FileVersion `1.1.3.0`,
-  ProductVersion `1.1.3`, ProductName `DeskPulse`;
+  `DESKPULSE_VERSION_STRING` (`1.1.4`), `DESKPULSE_VERSION_MAJOR/MINOR/PATCH`,
+  `DESKPULSE_TAG` (`v1.1.4`), `DESKPULSE_OFFICIAL_REPO`;
+- `resources/DeskPulse.rc.in` → `VERSIONINFO`: FileVersion `1.1.4.0`,
+  ProductVersion `1.1.4`, ProductName `DeskPulse`;
 - `src/wh_compat.h` (`WH_MOD_VERSION`) и окно настроек («Информация о
   программе», «Обновления») используют сгенерированный заголовок;
 - `build_installer.bat` читает версию из `CMakeLists.txt`
-  (резервное значение `1.1.3`).
+  (резервное значение `1.1.4`).
 
 ## Файлы релиза
 
-В разделе **Assets** релиза `v1.1.3` публикуются:
+В разделе **Assets** релиза `v1.1.4` публикуются:
 
 - **`DeskPulse.exe`** — готовая автономная программа для Windows x64
   (статически слинкованная CRT, без внешних DLL); именно этот файл
@@ -123,27 +124,27 @@ Calendar / Weather, реестра профилей Watch и механизма 
 ## Публикация на GitHub (только после отдельного подтверждения)
 
 ```bat
-gh release create v1.1.3 ^
+gh release create v1.1.4 ^
   dist\DeskPulse.exe ^
   dist\DeskPulse-Portable.zip ^
   dist\SHA256SUMS.txt ^
-  --repo DeskHunt/DeskPulse --title "DeskPulse 1.1.3" ^
-  --notes-file release\DeskPulse-V.1.1.3-Release-notes.md
+  --repo DeskHunt/DeskPulse --title "DeskPulse 1.1.4" ^
+  --notes-file release\DeskPulse-V.1.1.4-Release-notes.md
 ```
 
 Проверка опубликованного релиза:
 
 ```bat
-gh release view v1.1.3 --repo DeskHunt/DeskPulse
-gh release download v1.1.3 --repo DeskHunt/DeskPulse --dir verify --clobber
+gh release view v1.1.4 --repo DeskHunt/DeskPulse
+gh release download v1.1.4 --repo DeskHunt/DeskPulse --dir verify --clobber
 ```
 
 ## Проверка перед публикацией
 
-- Тег `v1.1.3` указывает на проверенный коммит; `CMakeLists.txt`,
-  `VERSIONINFO` EXE, окно «О программе» и updater показывают `1.1.3` /
-  `DeskPulse V.1.1.3`.
-- `DeskPulseCoreTests.exe` — 436 проверок, 0 ошибок.
+- Тег `v1.1.4` указывает на проверенный коммит; `CMakeLists.txt`,
+  `VERSIONINFO` EXE, окно «О программе» и updater показывают `1.1.4` /
+  `DeskPulse V.1.1.4`.
+- `DeskPulseCoreTests.exe` — 445 проверок, 0 ошибок.
 - `DeskPulse.exe` запускается из пустой папки без DLL; `dumpbin /dependents`
   не содержит `VCRUNTIME140*`, `MSVCP140*`, `ucrtbase`; встроенный ресурс
   `IDR_UPDATER_HELPER` присутствует; файл не подписан.

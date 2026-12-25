@@ -314,6 +314,24 @@ inline std::string VersionToString(const Version& v) {
     return std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.patch);
 }
 
+// Numeric version ("1.1.4") from a strict release tag ("v1.1.4"), or empty.
+// The install helper's --version argument uses this numeric form.
+inline std::string VersionNumberFromTag(const std::string& tag) {
+    Version v;
+    return ParseStrictVersion(tag, &v) ? VersionToString(v) : std::string();
+}
+
+// User-visible download file name in the Windows Downloads folder.
+inline std::string UpdateDownloadFileName(const std::string& tag) {
+    const std::string version = VersionNumberFromTag(tag);
+    return version.empty() ? std::string() : "DeskPulse-" + version + ".exe";
+}
+
+// Builds from 1.1.4 onward signal a named event when startup finished.
+inline bool RequiresUpdateReadySignal(const Version& version) {
+    return CompareVersions(version, Version{1, 1, 4}) >= 0;
+}
+
 // ── releases / assets ───────────────────────────────────────────────────────
 inline constexpr const char* kExpectedAssetName = "DeskPulse.exe";
 inline constexpr const char* kChecksumsAssetName = "SHA256SUMS.txt";

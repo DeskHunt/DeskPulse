@@ -60,6 +60,17 @@ void TestVersions() {
     CHECK(UpdaterCore::CompareVersions(a, b) < 0);
     CHECK(UpdaterCore::ParseVersionNumbers("1.1.0", &a));
     CHECK(UpdaterCore::VersionToString(a) == "1.1.0");
+    // Updater 1.1.4 helpers: numeric version argument, Downloads file name,
+    // and readiness-signal requirement for builds from 1.1.4 onward.
+    CHECK(UpdaterCore::VersionNumberFromTag("v1.1.4") == "1.1.4");
+    CHECK(UpdaterCore::VersionNumberFromTag("1.1.4").empty());
+    CHECK(UpdaterCore::VersionNumberFromTag("v1.1.4-beta").empty());
+    CHECK(UpdaterCore::UpdateDownloadFileName("v1.1.4") == "DeskPulse-1.1.4.exe");
+    CHECK(UpdaterCore::UpdateDownloadFileName("v1.1.3") == "DeskPulse-1.1.3.exe");
+    CHECK(UpdaterCore::UpdateDownloadFileName("1.1.4").empty());
+    CHECK(!UpdaterCore::RequiresUpdateReadySignal(UpdaterCore::Version{1, 1, 3}));
+    CHECK(UpdaterCore::RequiresUpdateReadySignal(UpdaterCore::Version{1, 1, 4}));
+    CHECK(UpdaterCore::RequiresUpdateReadySignal(UpdaterCore::Version{1, 2, 0}));
 }
 
 void TestReleases() {
