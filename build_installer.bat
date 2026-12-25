@@ -28,7 +28,7 @@ if not defined APP_EXE (
 rem --- 2. Read the application version from CMakeLists.txt --------------------
 set "APP_VERSION="
 for /f "tokens=3" %%v in ('findstr /r /c:"^project(DeskPulse VERSION " "%~dp0CMakeLists.txt"') do set "APP_VERSION=%%v"
-if not defined APP_VERSION set "APP_VERSION=1.1.1"
+if not defined APP_VERSION set "APP_VERSION=1.1.2"
 echo Application version: %APP_VERSION%
 
 rem --- 3. Stage only the files that belong in the installed application -------

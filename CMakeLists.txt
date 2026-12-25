@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.20)
-project(DeskPulse VERSION 1.1.1 LANGUAGES CXX RC)
-set(DESKPULSE_RELEASE_NAME "V.1.1.1")
+project(DeskPulse VERSION 1.1.2 LANGUAGES CXX RC)
+set(DESKPULSE_RELEASE_NAME "V.1.1.2")
 set(DESKPULSE_OFFICIAL_REPO "DeskHunt/DeskPulse")
 
 set(CMAKE_CXX_STANDARD 20)

@@ -112,9 +112,15 @@ using namespace std::chrono_literals;
 #include "battery_alert.h"
 #include "audio_scene.h"
 #include "monitor_layout.h"
+#include "watch_clock_style.h"
+#include "watch_mechanism.h"
+#include "calendar_weather_mode.h"
 
 namespace Srm = DeskPulse::Srm;
 namespace BattAlert = DeskPulse::BatteryAlert;
+namespace WatchClock = DeskPulse::WatchClock;
+namespace WatchMechanism = DeskPulse::WatchMechanism;
+namespace CalWeather = DeskPulse::CalendarWeather;
 #include "automation.h"
 #include "../resources/media_icon_ids.h"
 
@@ -7982,15 +7988,19 @@ inline bool UsesDwmBackdrop(BackdropMaterial material) {
 }
 
 // User-orderable scenes. Primary is Media Control: a system function shown
-// automatically while a media session is active and never part of the eight
-// user scenes. Legacy kinds are kept only for parsing old Scene.Last tokens.
+// automatically while a media session is active and never part of the user
+// scenes. Calendar and Weather are two independent registered scenes that
+// share one saved order slot (Calendar immediately followed by Weather) and
+// one master toggle; Modules.CalendarWeatherMode selects which are visible.
+// Legacy kinds are kept only for parsing old Scene.Last tokens.
 enum class TabKind : uint8_t {
     Primary = 0,
     Watch,
     Volume,
     Hardware,
     Bluetooth,
-    CalendarWeather,
+    Calendar,
+    Weather,
     Timer,
     FileTray,
     Clipboard,
@@ -8044,7 +8054,8 @@ struct Settings {
     bool battery = true;
     bool volume = true;
     bool watchTab = true;          // Modules.WatchTab: the Watch scene
-    bool calendarWeatherTab = true; // Modules.CalendarWeatherTab: merged Calendar / Weather scene
+    bool calendarWeatherTab = true; // Modules.CalendarWeatherTab: Calendar / Weather scene slot enabled
+    CalWeather::Mode calendarWeatherMode = CalWeather::Mode::Combined;  // Modules.CalendarWeatherMode
     bool brightness = true;
     CalendarAccentMode calendarAccent = CalendarAccentMode::Accent;
     bool privacyDots = true;
@@ -8182,6 +8193,7 @@ struct Settings {
     bool mediaPillClock = false;    // show the clock inside the collapsed media pill
     bool dateFirst = false;
     int firstDayOfWeek = -1;        // 0 = Sunday .. 6 = Saturday, -1 = follow Windows
+    std::wstring clockStyle = WatchClock::DefaultId();  // Modules.ClockStyle: profile ID from WatchClock registry
     bool calendarShowTime = true;   // Modules.CalendarShowTime: HH:MM in the calendar's big-date block
     bool calendarTab = true;        // Modules.CalendarTab: the Calendar tab can be disabled like any other
 
@@ -9319,7 +9331,6 @@ std::atomic<double> g_btTabSeenAt{0.0};
 // The weather card (render thread draws, window thread clicks): Sky page open, and where its chip and hero are, in
 // content units. g_skyPaused: battery saver is on, so the sky stands still.
 thread_local bool g_weatherSkyPage = false;
-thread_local int g_calendarWeatherPage = 0;  // 0 = Weather, 1 = Calendar (inside the merged scene)
 thread_local D2D1_RECT_F g_weatherChipHit{};
 thread_local D2D1_RECT_F g_weatherHeroHit{};
 std::atomic<double> g_weatherTabSeenAt{0.0};
@@ -9622,6 +9633,41 @@ inline bool IsUserSceneKind(TabKind kind) {
     return kind >= TabKind::Watch && kind <= TabKind::Clipboard;
 }
 
+// Calendar and Weather are two independent scene kinds that always occupy an
+// adjacent pair in the saved order (Calendar immediately before Weather) and
+// share one enabled master toggle. The mode decides which are visible.
+inline bool IsCalendarWeatherKind(TabKind kind) {
+    return kind == TabKind::Calendar || kind == TabKind::Weather;
+}
+
+inline void NormalizeCalendarWeatherOrder(std::vector<TabKind>& order) {
+    std::vector<TabKind> out;
+    out.reserve(order.size() + 2);
+    bool inserted = false;
+    for (TabKind kind : order) {
+        if (IsCalendarWeatherKind(kind)) {
+            if (!inserted) {
+                out.push_back(TabKind::Calendar);
+                out.push_back(TabKind::Weather);
+                inserted = true;
+            }
+            continue;
+        }
+        out.push_back(kind);
+    }
+    if (!inserted) {
+        out.push_back(TabKind::Calendar);
+        out.push_back(TabKind::Weather);
+    }
+    order.swap(out);
+}
+
+inline bool TabKindShowsInMode(TabKind kind, CalWeather::Mode mode) {
+    if (kind == TabKind::Calendar) return CalWeather::ShowsCalendar(mode);
+    if (kind == TabKind::Weather) return CalWeather::ShowsWeather(mode);
+    return true;
+}
+
 inline const wchar_t* TabKindStableId(TabKind kind) {
     switch (kind) {
         case TabKind::Primary: return L"primary";
@@ -9629,7 +9675,8 @@ inline const wchar_t* TabKindStableId(TabKind kind) {
         case TabKind::Volume: return L"volume";
         case TabKind::Hardware: return L"hardware";
         case TabKind::Bluetooth: return L"bluetooth";
-        case TabKind::CalendarWeather: return L"calendarweather";
+        case TabKind::Calendar: return L"calendar";
+        case TabKind::Weather: return L"weather";
         case TabKind::Timer: return L"timer";
         case TabKind::FileTray: return L"files";
         case TabKind::Clipboard: return L"clipboard";
@@ -9658,8 +9705,13 @@ inline TabKind ParseTabKindToken(std::wstring token) {
     if (token == L"hardware" || token == L"systemmonitor" || token == L"system-monitor" ||
         token == L"system_monitor") return TabKind::Hardware;
     if (token == L"bluetooth") return TabKind::Bluetooth;
-    if (token == L"calendarweather" || token == L"calendar-weather" || token == L"calendar_weather" ||
-        token == L"calendar" || token == L"weather") return TabKind::CalendarWeather;
+    if (token == L"calendar") return TabKind::Calendar;
+    if (token == L"weather") return TabKind::Weather;
+    // Legacy merged token: marks the Calendar -> Weather pair slot; for
+    // Scene.Last display/selection it resolves to the first scene, Calendar.
+    if (token == L"calendarweather" || token == L"calendar-weather" || token == L"calendar_weather") {
+        return TabKind::Calendar;
+    }
     if (token == L"timer" || token == L"desktimer") return TabKind::Timer;
     if (token == L"files" || token == L"filetray" || token == L"file-tray" ||
         token == L"file_tray") return TabKind::FileTray;
@@ -9672,7 +9724,7 @@ inline TabKind ParseTabKindToken(std::wstring token) {
 
 inline std::vector<TabKind> DefaultTabOrder() {
     return {TabKind::Watch, TabKind::Volume, TabKind::Hardware, TabKind::Bluetooth,
-            TabKind::CalendarWeather, TabKind::Timer, TabKind::FileTray, TabKind::Clipboard};
+            TabKind::Calendar, TabKind::Weather, TabKind::Timer, TabKind::FileTray, TabKind::Clipboard};
 }
 
 inline void PinWatchFirstTab(std::vector<TabKind>& order) {
@@ -9687,13 +9739,21 @@ inline std::vector<TabKind> ParseTabOrder(const std::wstring& raw) {
     std::vector<TabKind> order;
     bool explicitWatch = false;
     bool sawAnyScene = false;
+    bool groupAdded = false;
     size_t start = 0;
     while (start <= raw.size()) {
         const size_t comma = raw.find(L',', start);
         const std::wstring token = raw.substr(start, comma == std::wstring::npos ? std::wstring::npos : comma - start);
         const TabKind kind = ParseTabKindToken(token);
         if (kind == TabKind::Watch) explicitWatch = true;
-        if (IsUserSceneKind(kind)) {
+        if (IsCalendarWeatherKind(kind)) {
+            sawAnyScene = true;
+            if (!groupAdded) {
+                groupAdded = true;
+                order.push_back(TabKind::Calendar);
+                order.push_back(TabKind::Weather);
+            }
+        } else if (IsUserSceneKind(kind)) {
             sawAnyScene = true;
             if (std::find(order.begin(), order.end(), kind) == order.end()) order.push_back(kind);
         } else if (kind == TabKind::Primary) {
@@ -9710,35 +9770,26 @@ inline std::vector<TabKind> ParseTabOrder(const std::wstring& raw) {
     for (TabKind kind : DefaultTabOrder()) {
         if (std::find(order.begin(), order.end(), kind) == order.end()) order.push_back(kind);
     }
-    // Watch is pinned first; a saved value that places it later is normalized.
+    // Calendar then Weather stay an adjacent pair; Watch is pinned first.
+    NormalizeCalendarWeatherOrder(order);
     PinWatchFirstTab(order);
     return order;
 }
 
-inline std::wstring TabOrderToString(const std::vector<TabKind>& order) {
+inline std::wstring TabOrderToString(const std::vector<TabKind>& raw) {
+    std::vector<TabKind> order = raw;
+    for (TabKind kind : DefaultTabOrder()) {
+        if (std::find(order.begin(), order.end(), kind) == order.end()) order.push_back(kind);
+    }
+    NormalizeCalendarWeatherOrder(order);
+    PinWatchFirstTab(order);
     std::wstring out;
-    auto append = [&](TabKind kind) {
-        if (!IsUserSceneKind(kind)) return;
-        std::wstring token = TabKindStableId(kind);
-        if (out.empty()) {
-            out = std::move(token);
-            return;
-        }
-        // Never write Watch twice if the caller passed a duplicated vector.
-        size_t pos = 0;
-        while ((pos = out.find(token, pos)) != std::wstring::npos) {
-            const bool leftOk = pos == 0 || out[pos - 1] == L',';
-            const bool rightOk = pos + token.size() == out.size() || out[pos + token.size()] == L',';
-            if (leftOk && rightOk) return;
-            pos += token.size();
-        }
-        out += L",";
-        out += token;
-    };
-    // Watch is always serialized first; the rest keep their relative order.
-    append(TabKind::Watch);
     for (TabKind kind : order) {
-        if (kind != TabKind::Watch) append(kind);
+        if (!IsUserSceneKind(kind)) continue;
+        const wchar_t* token = TabKindStableId(kind);
+        if (!token || !*token) continue;
+        if (!out.empty()) out.push_back(L',');
+        out += token;
     }
     return out;
 }
@@ -9761,7 +9812,10 @@ inline bool TabKindIsActive(TabKind kind, const Settings& settings, bool mediaVi
         case TabKind::Volume: return settings.volume;
         case TabKind::Hardware: return settings.hardwareMonitorModule;
         case TabKind::Bluetooth: return settings.bluetoothTab;
-        case TabKind::CalendarWeather: return settings.calendarWeatherTab;
+        case TabKind::Calendar:
+            return settings.calendarWeatherTab && CalWeather::ShowsCalendar(settings.calendarWeatherMode);
+        case TabKind::Weather:
+            return settings.calendarWeatherTab && CalWeather::ShowsWeather(settings.calendarWeatherMode);
         case TabKind::Timer: return settings.timerEnabled;
         case TabKind::FileTray: return settings.fileTrayModule;
         case TabKind::Clipboard: return settings.clipboardTab;
@@ -9854,8 +9908,16 @@ inline void PersistUserSceneKind(TabKind kind) {
 inline int ResolveSceneIndex(TabKind kind, const Settings& settings) {
     const TabPlan plan = CurrentTabPlan(settings);
     if (plan.tabs.empty()) return 0;
+    // A selected Calendar / Weather scene that the current mode hides resolves
+    // to its active Calendar/Weather partner, so changing the mode keeps the
+    // user inside the Calendar -> Weather group.
     const int direct = plan.IndexOf(kind);
     if (direct >= 0) return direct;
+    if (IsCalendarWeatherKind(kind)) {
+        const TabKind other = kind == TabKind::Calendar ? TabKind::Weather : TabKind::Calendar;
+        const int peer = plan.IndexOf(other);
+        if (peer >= 0) return peer;
+    }
     if (kind == TabKind::Primary) {
         const int watchIdx = plan.IndexOf(TabKind::Watch);
         return watchIdx >= 0 ? watchIdx : 0;
@@ -9928,7 +9990,8 @@ int MediaTabIndex(const Settings& settings) {
 }
 
 int WeatherTabIndexIn(const Settings& settings, bool mediaView) {
-    return settings.calendarWeatherTab ? BuildTabPlan(settings, mediaView).IndexOf(TabKind::CalendarWeather) : -1;
+    if (!settings.weather) return -1;  // hidden in Calendar-only mode or when the scene slot is off
+    return BuildTabPlan(settings, mediaView).IndexOf(TabKind::Weather);
 }
 
 bool AirQualityTabOn(const Settings& settings) {
@@ -9967,7 +10030,8 @@ int TabDrawId(TabKind kind, bool mediaView) {
         case TabKind::Volume: return 10;
         case TabKind::Hardware: return 2;
         case TabKind::Bluetooth: return 6;
-        case TabKind::CalendarWeather: return 12;
+        case TabKind::Calendar: return 12;
+        case TabKind::Weather: return 13;
         case TabKind::Timer: return 11;
         case TabKind::FileTray: return 4;
         case TabKind::Clipboard: return 9;
@@ -11956,6 +12020,7 @@ void LoadSettings() {
         next.firstDayOfWeek = -1;
     }
     next.mediaPillClock = Wh_GetIntSetting(L"Modules.MediaPillClock") != 0;
+    next.clockStyle = WatchClock::NormalizeId(GetStringSettingCopy(L"Modules.ClockStyle"));
     next.calendarShowTime = Wh_GetIntSetting(L"Modules.CalendarShowTime") != 0;
     {
         auto cfgBool = [](const std::wstring& value, bool fallback) {
@@ -11972,10 +12037,14 @@ void LoadSettings() {
             next.calendarWeatherTab = cfgBool(legacyCal, true) || cfgBool(legacyWeather, false);
         }
         next.watchTab = cfgBool(GetStringSettingCopy(L"Modules.WatchTab"), true);
+        next.calendarWeatherMode = CalWeather::Parse(GetStringSettingCopy(L"Modules.CalendarWeatherMode"));
         // Existing components read these fields for the calendar/weather view
-        // and weather fetching; the combined scene is their single source.
-        next.calendarTab = next.calendarWeatherTab;
-        next.weather = next.calendarWeatherTab;
+        // and weather fetching; they follow the enabled scene slot and the
+        // concrete scene selected by the mode.
+        const bool calendarScene = next.calendarWeatherTab && next.calendarWeatherMode != CalWeather::Mode::Weather;
+        const bool weatherScene = next.calendarWeatherTab && next.calendarWeatherMode != CalWeather::Mode::Calendar;
+        next.calendarTab = calendarScene;
+        next.weather = weatherScene;
     }
 
     // ── Localization (#35) ───────────────────────────────────────────────────
@@ -12406,6 +12475,7 @@ void LoadSettings() {
     // this, both could read the same "old" values and each decide a hotkey
     // re-registration was needed, or neither would.
     bool cityChanged = false;
+    bool weatherDemandChanged = false;
     bool weatherUnitChanged = false;
     bool weatherUnitFahrenheit = false;
     bool hotkeySettingChanged = false;
@@ -12418,7 +12488,17 @@ void LoadSettings() {
         std::lock_guard lock(g_settingsMutex);
         // A unit change only re-renders already-loaded metric data: it never
         // clears the snapshot and never triggers a network request.
-        cityChanged = next.weatherCity != g_settings.weatherCity || next.weather != g_settings.weather ||
+        const bool nextWeatherNeeded = next.weather || WatchClock::UsesWeather(next.clockStyle);
+        const bool prevWeatherNeeded = g_settings.weather || WatchClock::UsesWeather(g_settings.clockStyle);
+        weatherDemandChanged = nextWeatherNeeded != prevWeatherNeeded;
+        // While either the old or new state uses the Watch weather dial, a
+        // scene toggle must not discard weather data the dial still needs.
+        // Switching only the dial style neither clears shared weather nor
+        // causes a flicker: the worker is woken separately via the event below.
+        const bool weatherDialActive =
+            WatchClock::UsesWeather(next.clockStyle) || WatchClock::UsesWeather(g_settings.clockStyle);
+        cityChanged = next.weatherCity != g_settings.weatherCity ||
+                      (!weatherDialActive && next.weather != g_settings.weather) ||
                       next.airQuality != g_settings.airQuality;
         weatherUnitChanged = next.weatherFahrenheit != g_settings.weatherFahrenheit;
         weatherUnitFahrenheit = next.weatherFahrenheit;
@@ -12500,7 +12580,7 @@ void LoadSettings() {
             w.windSpeed = wind >= 0 ? std::to_wstring(int(std::lround(wind))) : L"";
         }
     }
-    if (cityChanged && g_settingsChangedEvent) {
+    if ((cityChanged || weatherDemandChanged) && g_settingsChangedEvent) {
         SetEvent(g_settingsChangedEvent);
     }
     // Installs or removes WH_KEYBOARD_LL to match. The keyboard thread would pick
@@ -18508,14 +18588,21 @@ DWORD WINAPI WeatherThreadProc(void*) {
             // g_settings, so the old g_stateMutex here guarded nothing and left
             // the weatherCity string copy racing against LoadSettings().
             std::lock_guard lock(g_settingsMutex);
-            weatherEnabled = g_settings.weather;
+            // The shared weather worker runs when the Calendar / Weather scene is
+            // enabled OR the Watch analog dial shows the weather style. It stays one
+            // worker with one cache/TTL either way, independent of the weather scene.
+            weatherEnabled = g_settings.weather || WatchClock::UsesWeather(g_settings.clockStyle);
             cityOverride = g_settings.weatherCity;
             isFahrenheit = g_settings.weatherFahrenheit;
             airQualityEnabled = g_settings.airQuality;
         }
 
         if (!weatherEnabled) {
-            WaitForSingleObject(g_stopEvent, 2000);
+            // Wake immediately if weather is requested again (scene enabled or
+            // Watch weather dial selected), otherwise idle without polling work.
+            HANDLE events[] = {g_stopEvent, g_settingsChangedEvent};
+            const DWORD count = g_settingsChangedEvent ? 2u : 1u;
+            if (WaitForMultipleObjects(count, events, FALSE, 2000) == WAIT_OBJECT_0) break;
             continue;
         }
 
@@ -25503,7 +25590,14 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     // "Открыть сцену" (enabled scenes only), "Настройки…" (always) and a
     // re-enable/disable switch. Disabled scenes remain visible here.
     {
-        const std::vector<Scenes::Id> order = Scenes::ParseOrder(WhCompat::GetString(L"Modules.TabOrder"));
+        const std::vector<Scenes::Id> order = [&]() {
+            std::vector<Scenes::Id> o = Scenes::ParseOrder(WhCompat::GetString(L"Modules.TabOrder"));
+            const std::wstring mode = WhCompat::GetString(L"Modules.CalendarWeatherMode");
+            o.erase(std::remove_if(o.begin(), o.end(), [&](Scenes::Id id) {
+                return !Scenes::ModeShowsScene(id, mode);
+            }), o.end());
+            return o;
+        }();
         HMENU scenesMenu = CreatePopupMenu();
         for (size_t i = 0; i < order.size(); ++i) {
             const Scenes::SceneDef& def = Scenes::Def(order[i]);
@@ -25537,11 +25631,18 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     DwmBackdrop::EnsureBehind(hwnd);
     g_layoutDirty = true;
 
-    // Scene registry commands (submenu per scene, all eight in saved order).
-    if (cmd >= kSceneMenuIdBase && cmd < kSceneMenuIdBase + 8 * kSceneMenuStride) {
+    // Scene registry commands (submenu per active scene, in saved order).
+    if (cmd >= kSceneMenuIdBase && cmd < kSceneMenuIdBase + Scenes::kSceneCount * kSceneMenuStride) {
         const size_t index = (cmd - kSceneMenuIdBase) / kSceneMenuStride;
         const UINT action = (cmd - kSceneMenuIdBase) % kSceneMenuStride;
-        const std::vector<Scenes::Id> order = Scenes::ParseOrder(WhCompat::GetString(L"Modules.TabOrder"));
+        const std::vector<Scenes::Id> order = [&]() {
+            std::vector<Scenes::Id> o = Scenes::ParseOrder(WhCompat::GetString(L"Modules.TabOrder"));
+            const std::wstring mode = WhCompat::GetString(L"Modules.CalendarWeatherMode");
+            o.erase(std::remove_if(o.begin(), o.end(), [&](Scenes::Id id) {
+                return !Scenes::ModeShowsScene(id, mode);
+            }), o.end());
+            return o;
+        }();
         if (index >= order.size()) return;
         const Scenes::SceneDef& def = Scenes::Def(order[index]);
         if (action == 1) {
@@ -26599,7 +26700,7 @@ class Renderer {
                 MeasureTextWidthCached(WidestDigitForm(clock), fmt, idleClockWidthCache_);
         }
 
-        metrics.hasWeather = settings.calendarWeatherTab;
+        metrics.hasWeather = settings.weather;  // only while the Weather / combined scene is active
         if (metrics.hasWeather) {
             // Mirrors the label DrawIdleDashboard builds, including the no-data
             // placeholder, so the reserved slot matches what gets drawn.
@@ -26842,6 +26943,8 @@ class Renderer {
         calClockFormat_ = nullptr;
         timeDashboardFormat_ = nullptr;
         dateDashboardFormat_ = nullptr;
+        watchNumeralFormat_ = nullptr;
+        watchRomanFormat_ = nullptr;
 
         const wchar_t* defaultDisplay = L"Segoe UI Variable Display";
         const wchar_t* defaultSmall = L"Segoe UI Variable Small";
@@ -26886,7 +26989,7 @@ class Renderer {
                      DWRITE_FONT_STRETCH_NORMAL, 13.0f * ts, idleTextFormat_);
         createFormat(mainFamily, defaultDisplay,
                      DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                     DWRITE_FONT_STRETCH_NORMAL, 58.0f * ts, calDayLargeFormat_);
+                     DWRITE_FONT_STRETCH_NORMAL, 65.0f * ts, calDayLargeFormat_);
         createFormat(mainFamily, defaultDisplay,
                      DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
                      DWRITE_FONT_STRETCH_NORMAL, 14.4f * ts, calGridFormat_);
@@ -26901,6 +27004,22 @@ class Renderer {
         createFormat(mainFamily, defaultDisplay,
                      DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
                      DWRITE_FONT_STRETCH_NORMAL, 16.0f * ts, dateDashboardFormat_);
+        // Dial numerals are part of the fixed 380x184 clock drawing, so their
+        // sizes are fixed too (the renderer transform scales them with size/DPI).
+        createFormat(L"Segoe UI", L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.2f, watchNumeralFormat_);
+        if (watchNumeralFormat_) {
+            watchNumeralFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            watchNumeralFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            watchNumeralFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        createFormat(L"Times New Roman", L"Georgia", DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                     DWRITE_FONT_STRETCH_NORMAL, 9.8f, watchRomanFormat_);
+        if (watchRomanFormat_) {
+            watchRomanFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            watchRomanFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            watchRomanFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
 
         usingFluentIcons_ = false;
         ComPtr<IDWriteFontCollection> sysFonts;
@@ -27314,6 +27433,19 @@ class Renderer {
         clockHaze_ = {};
         clockHalo_ = {};
         clockFur_ = {};
+        watchShadowGrad_ = {};
+        watchBezelGrad_ = {};
+        watchBezelInnerGrad_ = {};
+        watchDialGrad_ = {};
+        watchSunGlowGrad_ = {};
+        watchSunDiscGrad_ = {};
+        watchSnowGlowGrad_ = {};
+        watchHubOuterGrad_ = {};
+        watchHubInnerGrad_ = {};
+        watchHubPinGrad_ = {};
+        watchCloudGrad_ = LinearGradientSlot{};
+        watchDialStreakGrad_ = LinearGradientSlot{};
+        watchFogGrad_ = LinearGradientSlot{};
         for (auto& path : clockPaths_) path.Reset();
         swapGroupLayer_.Reset();
         for (ShapeEntry& e : shapeCache_) e = ShapeEntry{};
@@ -28512,23 +28644,16 @@ class Renderer {
         mutedBrush_->SetOpacity(0.75f);
     }
 
-    // The merged Calendar / Weather scene keeps both full dashboards: the
-    // weather page (with its Sky/Now internal page) and the full month calendar.
-    // Clicking the card switches between them.
-    void DrawCalendarWeatherScene(const SharedState& state, D2D1_RECT_F rect, const Settings& settings,
-                                  double now, float scale, SYSTEMTIME& local) {
-        if (g_calendarWeatherPage == 0) {
-            bool hasWeather = state.weather.hasData && (now - state.weather.lastUpdated < 3600.0);
-            std::wstring wIcon = L"🌡️";
-            std::wstring wText = Loc(L"Loading...");
-            if (hasWeather) {
-                wText = state.weather.weatherDesc;
-                GetWeatherIconAndText(state.weather.weatherCode, wIcon, wText);
-            }
-            DrawWeatherDashboard(state, rect, settings, now, scale, hasWeather, wIcon, wText);
-        } else {
-            DrawCalendarDashboard(state, rect, settings, now, scale, local);
+    void DrawWeatherScene(const SharedState& state, D2D1_RECT_F rect, const Settings& settings, double now,
+                          float scale) {
+        bool hasWeather = state.weather.hasData && (now - state.weather.lastUpdated < 3600.0);
+        std::wstring wIcon = L"🌡️";
+        std::wstring wText = Loc(L"Loading...");
+        if (hasWeather) {
+            wText = state.weather.weatherDesc;
+            GetWeatherIconAndText(state.weather.weatherCode, wIcon, wText);
         }
+        DrawWeatherDashboard(state, rect, settings, now, scale, hasWeather, wIcon, wText);
     }
 
     SkyUI::AqiView BuildAqiView(const SharedState& state, const Settings& settings, double now) {
@@ -31152,8 +31277,475 @@ class Renderer {
     }
 
 
+    // Compact current weather inside the Watch analog dial (style "С погодой").
+    // Drawn before the hands so they remain readable on top. Uses the same
+    // shared WeatherSnapshot/SkyCore classification as the weather scene; no
+    // separate fetch, timer or animation is started here.
+    // ---------------------------------------------------------------------
+    // Mechanical Watch dial
+    // ---------------------------------------------------------------------
+    // One shared silver-on-black mechanical template for all four styles:
+    // shadowed steel case, polished bezel, dark matte dial, minute track,
+    // beveled metallic hands, thin orange seconds hand and the central hub.
+    // Only the dial furniture differs (numerals and/or current weather icon).
+    // Drawn with the renderer's existing cached gradient brushes; no timers,
+    // allocations or separate redraws are added.
+
+    void DrawWatchDialWeather(D2D1_POINT_2F orb, const SharedState& state, double now,
+                              ID2D1SolidColorBrush* paint) {
+        if (!paint) return;
+        const float cx = orb.x;
+        const float cy = orb.y;
+        const bool hasWeather = state.weather.hasData && (now - state.weather.lastUpdated < 3600.0);
+        if (!hasWeather) {
+            // No fresh reading: a subtle engraved dash, never an invented sky.
+            paint->SetColor(D2D1::ColorF(0, 0, 0, 0.42f));
+            target_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, cy - 16.2f, cx + 6.5f, cy - 13.6f), 1.3f, 1.3f), paint);
+            paint->SetColor(D2D1::ColorF(0xCFD5DE, 0.55f));
+            target_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 17.0f, cx + 6.0f, cy - 15.0f), 1.0f, 1.0f), paint);
+            return;
+        }
+        const SkyArt::Input skyInput = SkyInputFor(state.weather, state.airQuality);
+        SkyCore::Scene scene = skyInput.sky.scene;
+        // Patchy precipitation is reported as a cloud scene with a nearby type;
+        // for the compact dial icon it is the visible current condition.
+        if (skyInput.sky.nearby != SkyCore::Scene::Clear) scene = skyInput.sky.nearby;
+
+        auto cloudShadowAt = [&](float x, float y, float s) {
+            paint->SetColor(D2D1::ColorF(0, 0, 0, 0.50f));
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.9f, y - 3.2f * s + 1.1f), 8.0f * s, 6.0f * s), paint);
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x - 7.4f * s + 0.9f, y + 0.4f * s + 1.1f), 5.4f * s, 4.8f * s), paint);
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 7.2f * s + 0.9f, y + 0.4f * s + 1.1f), 5.8f * s, 5.0f * s), paint);
+            target_->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(x - 12.0f * s + 0.9f, y - 0.8f * s + 1.1f, x + 12.6f * s + 0.9f, y + 5.4f * s + 1.1f), 3.0f * s, 3.0f * s), paint);
+        };
+        auto cloudAt = [&](float x, float y, float s, float alpha = 1.0f) {
+            const D2D1_GRADIENT_STOP stops[] = {
+                {0.00f, D2D1::ColorF(0xFAFCFF, 1.0f)},
+                {0.32f, D2D1::ColorF(0xD8E1EC, 1.0f)},
+                {0.68f, D2D1::ColorF(0xA4B1C2, 1.0f)},
+                {1.00f, D2D1::ColorF(0x748196, 1.0f)}};
+            ID2D1LinearGradientBrush* lit = UseLinearGradient(
+                watchCloudGrad_, stops, 4, D2D1::Point2F(x - 9.0f * s, y - 8.4f * s), D2D1::Point2F(x + 5.0f * s, y + 5.4f * s));
+            if (!lit) return;
+            lit->SetOpacity(alpha);
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y - 3.2f * s), 8.0f * s, 6.0f * s), lit);
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x - 7.4f * s, y + 0.4f * s), 5.4f * s, 4.8f * s), lit);
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 7.2f * s, y + 0.4f * s), 5.8f * s, 5.0f * s), lit);
+            target_->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(x - 12.0f * s, y - 0.8f * s, x + 12.6f * s, y + 5.4f * s), 3.0f * s, 3.0f * s), lit);
+            lit->SetOpacity(1.0f);
+            // Soft top-left highlight on the lit side.
+            paint->SetColor(D2D1::ColorF(1, 1, 1, 0.28f * alpha));
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x - 2.3f * s, y - 4.2f * s), 3.9f * s, 2.5f * s), paint);
+            paint->SetColor(D2D1::ColorF(1, 1, 1, 0.16f * alpha));
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x - 7.8f * s, y - 0.3f * s), 2.2f * s, 1.6f * s), paint);
+        };
+        auto cloud = [&](float x, float y, float s) {
+            cloudShadowAt(x, y, s);
+            cloudAt(x, y, s);
+        };
+
+        auto sunDisc = [&](float x, float y, float radius, bool rays) {
+            const float outer = radius * 2.35f;
+            const D2D1_GRADIENT_STOP glowStops[] = {
+                {0.00f, D2D1::ColorF(0xFFD56A, 0.42f)},
+                {0.48f, D2D1::ColorF(0xFFB13B, 0.18f)},
+                {1.00f, D2D1::ColorF(0xFFB13B, 0.0f)}};
+            if (ID2D1RadialGradientBrush* glow = UseRadialGradient(watchSunGlowGrad_, glowStops, 3,
+                                                                   D2D1::Point2F(x, y), outer, outer)) {
+                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), outer, outer), glow);
+            }
+            if (rays) {
+                paint->SetColor(D2D1::ColorF(0xFFD262, 0.92f));
+                for (int i = 0; i < 8; ++i) {
+                    const float a = static_cast<float>(i) * 3.14159265f / 4.0f;
+                    const float sx = std::sin(a), sy = -std::cos(a);
+                    target_->DrawLine(D2D1::Point2F(x + sx * radius * 1.72f, y + sy * radius * 1.72f),
+                                      D2D1::Point2F(x + sx * radius * 2.18f, y + sy * radius * 2.18f),
+                                      paint, std::max(1.2f, radius * 0.30f), RoundStroke());
+                }
+            }
+            const D2D1_GRADIENT_STOP discStops[] = {
+                {0.00f, D2D1::ColorF(0xFFF5CE, 1.0f)},
+                {0.42f, D2D1::ColorF(0xFFD35A, 1.0f)},
+                {0.82f, D2D1::ColorF(0xF7A326, 1.0f)},
+                {1.00f, D2D1::ColorF(0xD98610, 1.0f)}};
+            if (ID2D1RadialGradientBrush* disc = UseRadialGradient(
+                    watchSunDiscGrad_, discStops, 4, D2D1::Point2F(x - radius * 0.26f, y - radius * 0.30f),
+                    radius * 1.35f, radius * 1.35f)) {
+                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), radius, radius), disc);
+            }
+        };
+
+        auto dropAt = [&](float x, float y, float len) {
+            paint->SetColor(D2D1::ColorF(0, 0, 0, 0.40f));
+            target_->DrawLine(D2D1::Point2F(x + 1.65f, y + 0.9f), D2D1::Point2F(x - 0.35f, y + len + 0.9f),
+                              paint, 1.35f, RoundStroke());
+            paint->SetColor(D2D1::ColorF(0x9CD5FF, 0.96f));
+            target_->DrawLine(D2D1::Point2F(x + 0.7f, y), D2D1::Point2F(x - 1.1f, y + len), paint, 1.5f, RoundStroke());
+            paint->SetColor(D2D1::ColorF(0xE8F6FF, 0.62f));
+            target_->DrawLine(D2D1::Point2F(x + 0.35f, y + 0.7f), D2D1::Point2F(x - 0.7f, y + len * 0.62f),
+                              paint, 0.5f, RoundStroke());
+        };
+        auto flakeAt = [&](float x, float y, float radius) {
+            const float stroke = radius >= 3.4f ? 1.25f : 1.1f;
+            const D2D1_GRADIENT_STOP glowStops[] = {
+                {0.00f, D2D1::ColorF(0xCFEBFF, 0.34f)},
+                {0.55f, D2D1::ColorF(0x9CD4FF, 0.12f)},
+                {1.00f, D2D1::ColorF(0x9CD4FF, 0.0f)}};
+            if (ID2D1RadialGradientBrush* glow = UseRadialGradient(watchSnowGlowGrad_, glowStops, 3,
+                                                                   D2D1::Point2F(x, y), radius * 1.75f, radius * 1.75f)) {
+                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), radius * 1.75f, radius * 1.75f), glow);
+            }
+            auto spokes = [&](float ox, float oy, const D2D1_COLOR_F& color, float w) {
+                paint->SetColor(color);
+                for (int i = 0; i < 3; ++i) {
+                    const float a = static_cast<float>(i) * 3.14159265f / 3.0f;
+                    const float dx = std::sin(a) * radius, dy = std::cos(a) * radius;
+                    target_->DrawLine(D2D1::Point2F(ox - dx, oy - dy), D2D1::Point2F(ox + dx, oy + dy), paint, w, RoundStroke());
+                }
+            };
+            spokes(x + 0.7f, y + 0.9f, D2D1::ColorF(0, 0, 0, 0.42f), stroke + 0.35f);
+            spokes(x, y, D2D1::ColorF(0xE2F3FF, 0.98f), stroke);
+            if (radius >= 3.4f) {
+                // Small crystal branches at 60% of each spoke.
+                paint->SetColor(D2D1::ColorF(0xD3ECFF, 0.95f));
+                const float branch = radius * 0.34f;
+                for (int i = 0; i < 6; ++i) {
+                    const float a = static_cast<float>(i) * 3.14159265f / 3.0f;
+                    const float ux = std::sin(a), uy = std::cos(a);
+                    const float vx = -uy, vy = ux;
+                    const float bx = x + ux * radius * 0.60f, by = y + uy * radius * 0.60f;
+                    for (int side = -1; side <= 1; side += 2) {
+                        target_->DrawLine(D2D1::Point2F(bx, by),
+                                          D2D1::Point2F(bx + branch * (0.5f * ux + side * 0.866f * vx),
+                                                        by + branch * (0.5f * uy + side * 0.866f * vy)),
+                                          paint, 0.95f, RoundStroke());
+                    }
+                }
+            }
+        };
+
+        const float iy = cy - 17.0f;
+        switch (scene) {
+            case SkyCore::Scene::Clear:
+                sunDisc(cx, cy - 16.2f, 5.5f, true);
+                break;
+            case SkyCore::Scene::PartlyCloudy:
+                sunDisc(cx - 6.6f, cy - 20.6f, 4.2f, true);
+                cloud(cx + 2.0f, iy - 0.2f, 0.82f);
+                break;
+            case SkyCore::Scene::Cloudy:
+                cloud(cx, iy, 0.98f);
+                break;
+            case SkyCore::Scene::Overcast:
+                cloudAt(cx + 3.4f, iy - 2.0f, 0.72f, 0.72f);
+                cloudShadowAt(cx - 2.0f, iy + 1.2f, 0.92f);
+                cloudAt(cx - 2.0f, iy + 1.2f, 0.92f);
+                break;
+            case SkyCore::Scene::Fog:
+            case SkyCore::Scene::Mist:
+            case SkyCore::Scene::Haze: {
+                const float rows[4][3] = {
+                    {cy - 22.2f, 9.6f, 0.70f}, {cy - 18.9f, 12.2f, 0.60f},
+                    {cy - 15.6f, 8.6f, 0.52f}, {cy - 12.3f, 10.8f, 0.38f}};
+                const D2D1_GRADIENT_STOP stops[] = {
+                    {0.00f, D2D1::ColorF(0xDCE6F2, 0.0f)},
+                    {0.18f, D2D1::ColorF(0xDCE6F2, 0.70f)},
+                    {0.82f, D2D1::ColorF(0xDCE6F2, 0.70f)},
+                    {1.00f, D2D1::ColorF(0xDCE6F2, 0.0f)}};
+                for (const auto& row : rows) {
+                    ID2D1LinearGradientBrush* bar = UseLinearGradient(
+                        watchFogGrad_, stops, 4, D2D1::Point2F(cx - row[1], row[0]), D2D1::Point2F(cx + row[1], row[0]));
+                    if (!bar) continue;
+                    bar->SetOpacity(row[2]);
+                    target_->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(cx - row[1], row[0] - 0.85f, cx + row[1], row[0] + 0.85f), 0.85f, 0.85f), bar);
+                }
+                break;
+            }
+            case SkyCore::Scene::Thunderstorm:
+            case SkyCore::Scene::ThunderNearby: {
+                cloud(cx, cy - 18.1f, 0.95f);
+                const bool distant = scene == SkyCore::Scene::ThunderNearby;
+                const D2D1_POINT_2F bolt[] = {
+                    {cx + 1.1f, cy - 12.6f}, {cx - 2.6f, cy - 8.4f}, {cx + 0.1f, cy - 8.4f}, {cx - 1.6f, cy - 5.6f}};
+                paint->SetColor(D2D1::ColorF(0, 0, 0, 0.45f));
+                for (int i = 0; i + 1 < 4; ++i) target_->DrawLine(bolt[i], bolt[i + 1], paint, 2.1f, RoundStroke());
+                paint->SetColor(D2D1::ColorF(0xFFD45C, distant ? 0.74f : 0.98f));
+                for (int i = 0; i + 1 < 4; ++i) target_->DrawLine(bolt[i], bolt[i + 1], paint, 1.55f, RoundStroke());
+                paint->SetColor(D2D1::ColorF(0xFFF3C4, distant ? 0.45f : 0.72f));
+                for (int i = 0; i + 1 < 4; ++i) target_->DrawLine(
+                    D2D1::Point2F(bolt[i].x - 0.35f, bolt[i].y), D2D1::Point2F(bolt[i + 1].x - 0.35f, bolt[i + 1].y),
+                    paint, 0.45f, RoundStroke());
+                break;
+            }
+            case SkyCore::Scene::Snow:
+                cloud(cx, cy - 18.3f, 0.92f);
+                flakeAt(cx, cy - 9.4f, 3.9f);
+                break;
+            case SkyCore::Scene::Sleet:
+                cloud(cx, cy - 18.3f, 0.92f);
+                dropAt(cx - 4.8f, cy - 11.3f, 4.6f);
+                flakeAt(cx + 4.5f, cy - 9.6f, 2.9f);
+                break;
+            case SkyCore::Scene::Drizzle:
+            case SkyCore::Scene::Rain:
+            case SkyCore::Scene::Showers: {
+                cloud(cx, cy - 18.3f, 0.94f);
+                const bool light = scene == SkyCore::Scene::Drizzle;
+                const float top = cy - 11.5f;
+                const float len = light ? 3.4f : (scene == SkyCore::Scene::Showers ? 5.8f : 5.1f);
+                dropAt(cx - 6.2f, top, len);
+                dropAt(cx, top + (light ? 1.2f : 0.15f), len);
+                dropAt(cx + 6.2f, top, len);
+                break;
+            }
+            default:
+                cloud(cx, cy - 17.0f, 0.95f);
+                break;
+        }
+    }
+
+    void DrawMechanicalWatchDial(D2D1_POINT_2F orb, const SharedState& state, const Settings& settings,
+                                 double now, const SYSTEMTIME& local, ID2D1SolidColorBrush* paint,
+                                 const D2D1_MATRIX_3X2_F& scene) {
+        if (!paint) return;
+        constexpr float pi = 3.14159265f;
+        const float cx = orb.x, cy = orb.y;
+        const WatchClock::Profile& profile = WatchClock::Resolve(settings.clockStyle);
+        const WatchClock::Style style = profile.face;
+
+        // 1. Soft shadow under the case.
+        {
+            const D2D1_GRADIENT_STOP stops[] = {
+                {0.00f, D2D1::ColorF(0, 0, 0, 0.52f)},
+                {0.62f, D2D1::ColorF(0, 0, 0, 0.34f)},
+                {0.86f, D2D1::ColorF(0, 0, 0, 0.10f)},
+                {1.00f, D2D1::ColorF(0, 0, 0, 0.0f)}};
+            if (ID2D1RadialGradientBrush* sh = UseRadialGradient(watchShadowGrad_, stops, 4,
+                                                                 D2D1::Point2F(cx, cy + 2.6f), 61.0f, 61.0f)) {
+                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 2.6f), 61.0f, 61.0f), sh);
+            }
+        }
+        // 2. Brushed steel case / bezel: radial highlight top-left, then a
+        //    darker inner bevel stepped down to the recessed dial.
+        {
+            const D2D1_GRADIENT_STOP stops[] = {
+                {0.00f, D2D1::ColorF(0xFFFFFF, 0.98f)},
+                {0.14f, D2D1::ColorF(0xEDEFF3, 1.0f)},
+                {0.34f, D2D1::ColorF(0xCBD0D8, 1.0f)},
+                {0.56f, D2D1::ColorF(0x9AA1AB, 1.0f)},
+                {0.78f, D2D1::ColorF(0x646B75, 1.0f)},
+                {0.93f, D2D1::ColorF(0x3D4249, 1.0f)},
+                {1.00f, D2D1::ColorF(0x5A6068, 1.0f)}};
+            if (ID2D1RadialGradientBrush* rim = UseRadialGradient(
+                    watchBezelGrad_, stops, 7, D2D1::Point2F(cx - 16.0f, cy - 20.0f), 88.0f, 88.0f)) {
+                target_->FillEllipse(D2D1::Ellipse(orb, 57.0f, 57.0f), rim);
+            }
+            // Outer polished lip and inner step.
+            paint->SetColor(D2D1::ColorF(0x1D2024, 0.55f));
+            target_->DrawEllipse(D2D1::Ellipse(orb, 56.6f, 56.6f), paint, 0.9f);
+            const D2D1_GRADIENT_STOP bevelStops[] = {
+                {0.00f, D2D1::ColorF(0xB9C0CA, 1.0f)},
+                {0.18f, D2D1::ColorF(0x8A919B, 1.0f)},
+                {0.48f, D2D1::ColorF(0x565C65, 1.0f)},
+                {0.78f, D2D1::ColorF(0x2D3137, 1.0f)},
+                {1.00f, D2D1::ColorF(0x191C20, 1.0f)}};
+            if (ID2D1RadialGradientBrush* bevel = UseRadialGradient(
+                    watchBezelInnerGrad_, bevelStops, 5, D2D1::Point2F(cx - 9.0f, cy - 13.0f), 72.0f, 72.0f)) {
+                target_->FillEllipse(D2D1::Ellipse(orb, 53.2f, 53.2f), bevel);
+            }
+            paint->SetColor(D2D1::ColorF(0xFFFFFF, 0.26f));
+            target_->DrawEllipse(D2D1::Ellipse(orb, 53.0f, 53.0f), paint, 0.65f);
+        }
+        // 3. Dark matte dial with a soft top sheen. It is always dark: the
+        //    mechanical face is the shared material of all four styles.
+        {
+            const D2D1_GRADIENT_STOP dialStops[] = {
+                {0.00f, D2D1::ColorF(0x3B3F45, 1.0f)},
+                {0.30f, D2D1::ColorF(0x2D3136, 1.0f)},
+                {0.62f, D2D1::ColorF(0x1E2125, 1.0f)},
+                {0.86f, D2D1::ColorF(0x131518, 1.0f)},
+                {1.00f, D2D1::ColorF(0x090A0C, 1.0f)}};
+            if (ID2D1RadialGradientBrush* dial = UseRadialGradient(
+                    watchDialGrad_, dialStops, 5, D2D1::Point2F(cx, cy - 11.0f), 61.0f, 61.0f)) {
+                target_->FillEllipse(D2D1::Ellipse(orb, 50.4f, 50.4f), dial);
+            }
+            paint->SetColor(D2D1::ColorF(0, 0, 0, 0.70f));
+            target_->DrawEllipse(D2D1::Ellipse(orb, 50.1f, 50.1f), paint, 1.5f);
+            const D2D1_GRADIENT_STOP sheenStops[] = {
+                {0.00f, D2D1::ColorF(1, 1, 1, 0.075f)},
+                {0.42f, D2D1::ColorF(1, 1, 1, 0.035f)},
+                {1.00f, D2D1::ColorF(1, 1, 1, 0.0f)}};
+            if (ID2D1LinearGradientBrush* sheen = UseLinearGradient(
+                    watchDialStreakGrad_, sheenStops, 3, D2D1::Point2F(cx - 34.0f, cy - 46.0f),
+                    D2D1::Point2F(cx + 26.0f, cy + 22.0f))) {
+                target_->FillEllipse(D2D1::Ellipse(orb, 50.4f, 50.4f), sheen);
+            }
+            paint->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
+            target_->DrawEllipse(D2D1::Ellipse(orb, 49.2f, 49.2f), paint, 0.7f);
+        }
+        // 4. Minute track: 60 fine marks, 12 stronger hour batons. Each is
+        //    drawn with a tiny shadow and a warm pale-silver top edge.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = 0; i < 60; ++i) {
+                const float a = static_cast<float>(i) * pi / 30.0f;
+                const bool major = (i % 5) == 0;
+                if (pass == 0) {
+                    paint->SetColor(D2D1::ColorF(0, 0, 0, 0.58f));
+                } else {
+                    paint->SetColor(major ? D2D1::ColorF(0xECE7DC, 0.96f) : D2D1::ColorF(0xCFCAC0, 0.66f));
+                }
+                const float r1 = major ? 41.0f : 44.4f;
+                const float r2 = major ? 47.6f : 47.4f;
+                const float dx = (pass == 0) ? 0.55f : 0.0f;
+                const float dy = (pass == 0) ? 0.85f : 0.0f;
+                const float x1 = cx + r1 * std::sin(a) + dx, y1 = cy - r1 * std::cos(a) + dy;
+                const float x2 = cx + r2 * std::sin(a) + dx, y2 = cy - r2 * std::cos(a) + dy;
+                target_->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), paint,
+                                  major ? 1.9f : 0.8f, RoundStroke());
+            }
+        }
+        // 5. Style-specific dial furniture (numerals and/or weather icon).
+        const D2D1_COLOR_F numeralColor = D2D1::ColorF(0xEAE5DA, 0.98f);
+        auto arabicNumerals = [&]() {
+            if (!watchNumeralFormat_) return;
+            for (int hour = 1; hour <= 12; ++hour) {
+                const float a = static_cast<float>(hour) * pi / 6.0f;
+                const float x = cx + 34.2f * std::sin(a);
+                const float y = cy - 34.2f * std::cos(a);
+                const std::wstring label = std::to_wstring(hour);
+                paint->SetColor(D2D1::ColorF(0, 0, 0, 0.66f));
+                target_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), watchNumeralFormat_.Get(),
+                                   D2D1::RectF(x - 17.35f, y - 8.05f, x + 18.65f, y + 9.95f),
+                                   paint, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                paint->SetColor(numeralColor);
+                target_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), watchNumeralFormat_.Get(),
+                                   D2D1::RectF(x - 18.0f, y - 9.0f, x + 18.0f, y + 9.0f),
+                                   paint, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        };
+        auto romanNumerals = [&]() {
+            static const wchar_t* kRoman[13] = {L"", L"I", L"II", L"III", L"IV", L"V", L"VI",
+                                                L"VII", L"VIII", L"IX", L"X", L"XI", L"XII"};
+            if (!watchRomanFormat_) return;
+            for (int hour = 1; hour <= 12; ++hour) {
+                const float a = static_cast<float>(hour) * pi / 6.0f;
+                const float x = cx + 33.4f * std::sin(a);
+                const float y = cy - 33.4f * std::cos(a);
+                const wchar_t* label = kRoman[hour];
+                // Classic radial Roman numerals: each rotates with its hour
+                // (XII upright, III on the right, VI bottom, IX on the left).
+                paint->SetColor(D2D1::ColorF(0, 0, 0, 0.66f));
+                target_->SetTransform(
+                    D2D1::Matrix3x2F::Rotation(static_cast<float>(hour) * 30.0f) *
+                    D2D1::Matrix3x2F::Translation(x + 0.65f, y + 0.95f) * scene);
+                target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), watchRomanFormat_.Get(),
+                                   D2D1::RectF(-22.0f, -8.0f, 22.0f, 8.0f), paint, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                paint->SetColor(numeralColor);
+                target_->SetTransform(
+                    D2D1::Matrix3x2F::Rotation(static_cast<float>(hour) * 30.0f) *
+                    D2D1::Matrix3x2F::Translation(x, y) * scene);
+                target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), watchRomanFormat_.Get(),
+                                   D2D1::RectF(-22.0f, -8.0f, 22.0f, 8.0f), paint, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+            target_->SetTransform(scene);
+        };
+        if (style == WatchClock::Style::Arabic) {
+            arabicNumerals();
+        } else if (style == WatchClock::Style::Roman) {
+            romanNumerals();
+        } else if (style == WatchClock::Style::Weather) {
+            // Like the reference weather face, keep the 1..12 Arabic ring and
+            // put the compact current sky inside it.
+            arabicNumerals();
+            DrawWatchDialWeather(orb, state, now, paint);
+            target_->SetTransform(scene);
+        }
+
+        // 6. Hands: metallic bar hour/minute hands, thin orange seconds hand.
+        // Hand geometry comes from the mechanism; the face profile above only
+        // supplies visual furniture.
+        const WatchMechanism::HandAngles angles =
+            WatchMechanism::AnglesFor(local.wHour, local.wMinute, local.wSecond);
+        const float minuteAngle = angles.minute;
+        const float hourAngle = angles.hour;
+        const float secondAngle = angles.second;
+        auto drawMetalHand = [&](float angle, float length, float outerW) {
+            const float sx = std::sin(angle), sy = -std::cos(angle);
+            const D2D1_POINT_2F c0(cx - sx * 2.2f, cy - sy * 2.2f);
+            const D2D1_POINT_2F tip(cx + sx * length, cy + sy * length);
+            paint->SetColor(D2D1::ColorF(0, 0, 0, 0.50f));
+            target_->DrawLine(D2D1::Point2F(c0.x + 1.0f, c0.y + 1.6f), D2D1::Point2F(tip.x + 1.0f, tip.y + 1.6f),
+                              paint, outerW + 0.9f, RoundStroke());
+            paint->SetColor(D2D1::ColorF(0x666C75, 1.0f));
+            target_->DrawLine(c0, tip, paint, outerW, RoundStroke());
+            paint->SetColor(D2D1::ColorF(0xB9BFC8, 1.0f));
+            target_->DrawLine(c0, tip, paint, outerW * 0.78f, RoundStroke());
+            paint->SetColor(D2D1::ColorF(0xF7F8FA, 0.98f));
+            target_->DrawLine(D2D1::Point2F(c0.x - 0.35f, c0.y - 0.45f), D2D1::Point2F(tip.x - 0.35f, tip.y - 0.45f),
+                              paint, outerW * 0.30f, RoundStroke());
+        };
+        drawMetalHand(hourAngle, 28.2f, 4.9f);
+        drawMetalHand(minuteAngle, 40.2f, 4.1f);
+        {
+            const float sx = std::sin(secondAngle), sy = -std::cos(secondAngle);
+            const D2D1_POINT_2F tail(cx - sx * 9.6f, cy - sy * 9.6f);
+            const D2D1_POINT_2F tip(cx + sx * 45.0f, cy + sy * 45.0f);
+            paint->SetColor(D2D1::ColorF(0, 0, 0, 0.42f));
+            target_->DrawLine(D2D1::Point2F(tail.x + 0.8f, tail.y + 1.2f), D2D1::Point2F(tip.x + 0.8f, tip.y + 1.2f),
+                              paint, 1.5f, RoundStroke());
+            paint->SetColor(D2D1::ColorF(0xFF972F, 0.98f));
+            target_->DrawLine(tail, tip, paint, 1.15f, RoundStroke());
+            paint->SetColor(D2D1::ColorF(0xFFE0A6, 0.65f));
+            target_->DrawLine(D2D1::Point2F(tail.x - 0.25f, tail.y - 0.1f),
+                              D2D1::Point2F(cx + sx * 30.0f - 0.25f, cy + sy * 30.0f - 0.1f), paint, 0.45f, RoundStroke());
+            paint->SetColor(D2D1::ColorF(0xFF972F, 0.98f));
+            target_->FillEllipse(D2D1::Ellipse(tail, 1.8f, 1.8f), paint);
+        }
+        // 7. Central hub: shadow, steel outer cap, inner disc and gold pin.
+        {
+            paint->SetColor(D2D1::ColorF(0, 0, 0, 0.55f));
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 0.8f, cy + 1.4f), 5.5f, 5.5f), paint);
+            const D2D1_GRADIENT_STOP outerStops[] = {
+                {0.00f, D2D1::ColorF(0xFFFFFF, 1.0f)},
+                {0.35f, D2D1::ColorF(0xD6DBE2, 1.0f)},
+                {0.72f, D2D1::ColorF(0x868D97, 1.0f)},
+                {1.00f, D2D1::ColorF(0x3E434A, 1.0f)}};
+            if (ID2D1RadialGradientBrush* hub = UseRadialGradient(watchHubOuterGrad_, outerStops, 4,
+                                                                  D2D1::Point2F(cx - 1.5f, cy - 1.7f), 7.6f, 7.6f)) {
+                target_->FillEllipse(D2D1::Ellipse(orb, 5.1f, 5.1f), hub);
+            }
+            paint->SetColor(D2D1::ColorF(0x1B1E22, 0.72f));
+            target_->DrawEllipse(D2D1::Ellipse(orb, 5.1f, 5.1f), paint, 0.75f);
+            paint->SetColor(D2D1::ColorF(0x282C31, 0.88f));
+            target_->FillEllipse(D2D1::Ellipse(orb, 3.25f, 3.25f), paint);
+            const D2D1_GRADIENT_STOP innerStops[] = {
+                {0.00f, D2D1::ColorF(0xFFFFFF, 0.95f)},
+                {0.55f, D2D1::ColorF(0xC3C9D1, 0.98f)},
+                {1.00f, D2D1::ColorF(0x7D848E, 0.98f)}};
+            if (ID2D1RadialGradientBrush* cap = UseRadialGradient(watchHubInnerGrad_, innerStops, 3,
+                                                                  D2D1::Point2F(cx - 1.0f, cy - 1.1f), 4.8f, 4.8f)) {
+                target_->FillEllipse(D2D1::Ellipse(orb, 2.75f, 2.75f), cap);
+            }
+            const D2D1_GRADIENT_STOP pinStops[] = {
+                {0.00f, D2D1::ColorF(0xFFF0BD, 1.0f)},
+                {0.48f, D2D1::ColorF(0xE0A83A, 1.0f)},
+                {1.00f, D2D1::ColorF(0x8E5A14, 1.0f)}};
+            if (ID2D1RadialGradientBrush* pin = UseRadialGradient(watchHubPinGrad_, pinStops, 3,
+                                                                  D2D1::Point2F(cx - 0.45f, cy - 0.5f), 2.2f, 2.2f)) {
+                target_->FillEllipse(D2D1::Ellipse(orb, 1.35f, 1.35f), pin);
+            }
+            paint->SetColor(D2D1::ColorF(0, 0, 0, 0.35f));
+            target_->DrawEllipse(D2D1::Ellipse(orb, 1.35f, 1.35f), paint, 0.45f);
+        }
+    }
+
     void DrawTimeDashboard(const SharedState& state, D2D1_RECT_F rect, const Settings& settings, double now, float scale, SYSTEMTIME& local) {
-        (void)now;
         (void)scale;
         const bool micActive = state.system.micActive && settings.privacyDots && settings.privacyDotsMic;
         const bool camActive = state.system.cameraActive && settings.privacyDots && settings.privacyDotsCam;
@@ -31190,54 +31782,7 @@ class Renderer {
         }
 
         if (paint) {
-            constexpr float pi = 3.14159265f;
-            // Dial plate and double bezel.
-            paint->SetColor(WithAlpha(base, dark ? .50f : .58f));
-            target_->FillEllipse(D2D1::Ellipse(orb, 57, 57), paint);
-            paint->SetColor(WithAlpha(accent, .62f));
-            target_->DrawEllipse(D2D1::Ellipse(orb, 57, 57), paint, 1.5f);
-            paint->SetColor(WithAlpha(ink, dark ? .16f : .20f));
-            target_->DrawEllipse(D2D1::Ellipse(orb, 51.5f, 51.5f), paint, .8f);
-
-            // Minute ticks: 60 marks, longer and stronger every fifth.
-            for (int i = 0; i < 60; ++i) {
-                const float a = i * pi / 30.f;
-                const bool major = (i % 5) == 0;
-                const float r1 = major ? 42.0f : 46.5f;
-                const float r2 = 50.5f;
-                const float x1 = orb.x + r1 * std::sin(a);
-                const float y1 = orb.y - r1 * std::cos(a);
-                const float x2 = orb.x + r2 * std::sin(a);
-                const float y2 = orb.y - r2 * std::cos(a);
-                paint->SetColor(WithAlpha(ink, major ? 0.88f : 0.30f));
-                target_->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), paint, major ? 2.2f : 1.0f);
-            }
-
-            const float minutes = static_cast<float>(local.wMinute) + static_cast<float>(local.wSecond) / 60.0f;
-            const float minuteAngle = minutes * pi / 30.f;
-            const float hourAngle = (static_cast<float>(local.wHour % 12) + minutes / 60.f) * pi / 6.f;
-            const float secondAngle = static_cast<float>(local.wSecond) * pi / 30.f;
-            const float mx = orb.x + 39.5f * std::sin(minuteAngle);
-            const float my = orb.y - 39.5f * std::cos(minuteAngle);
-            const float hx = orb.x + 27.5f * std::sin(hourAngle);
-            const float hy = orb.y - 27.5f * std::cos(hourAngle);
-
-            // Second hand (thin, accent coloured with a short counterweight).
-            paint->SetColor(WithAlpha(accent, .95f));
-            target_->DrawLine(D2D1::Point2F(orb.x - 8.5f * std::sin(secondAngle), orb.y + 8.5f * std::cos(secondAngle)),
-                              D2D1::Point2F(orb.x + 44.0f * std::sin(secondAngle), orb.y - 44.0f * std::cos(secondAngle)),
-                              paint, 1.25f);
-            // Minute hand.
-            paint->SetColor(WithAlpha(ink, 0.92f));
-            target_->DrawLine(orb, D2D1::Point2F(mx, my), paint, 2.6f);
-            // Hour hand, gold like a classic mechanical movement.
-            const auto gold = D2D1::ColorF(0xFFBE42);
-            paint->SetColor(gold);
-            target_->DrawLine(orb, D2D1::Point2F(hx, hy), paint, 3.8f);
-            dot(mx, my, 2.7f, ink);
-            dot(hx, hy, 3.1f, gold);
-            dot(orb.x, orb.y, 4.6f, WithAlpha(ink, .95f));
-            dot(orb.x, orb.y, 2.1f, gold);
+            DrawMechanicalWatchDial(orb, state, settings, now, local, paint, scene);
         }
 
         // Keep the locale's time intact. Only style a trailing AM/PM marker separately.
@@ -31552,7 +32097,8 @@ class Renderer {
 
             DrawTabTransition(1, tabIdx, activeTabs, fullRect, now, [&](int activeTabId) {
                 if (activeTabId == 3) DrawTimeDashboard(state, fullRect, settings, now, scale, local);
-                else if (activeTabId == 12) DrawCalendarWeatherScene(state, fullRect, settings, now, scale, local);
+                else if (activeTabId == 12) DrawCalendarDashboard(state, fullRect, settings, now, scale, local);
+                else if (activeTabId == 13) DrawWeatherScene(state, fullRect, settings, now, scale);
                 else if (activeTabId == 2) DrawHardwareMonitorDashboard(state, fullRect, settings, scale);
                 else if (activeTabId == 4) DrawFileTrayDashboard(state, fullRect, settings, scale);
                 else if (activeTabId == 9) DrawClipboardDashboard(state, fullRect, scale);
@@ -32198,7 +32744,9 @@ class Renderer {
             } else if (activeTabId == 12) {
                 SYSTEMTIME local = {};
                 GetLocalTime(&local);
-                DrawCalendarWeatherScene(state, rect, settings, now, 1.0f, local);
+                DrawCalendarDashboard(state, rect, settings, now, 1.0f, local);
+            } else if (activeTabId == 13) {
+                DrawWeatherScene(state, rect, settings, now, 1.0f);
             } else if (activeTabId == 2) {
                 DrawHardwareMonitorDashboard(state, rect, settings, 1.0f);
             } else if (activeTabId == 4) {
@@ -37065,6 +37613,8 @@ class Renderer {
     ComPtr<IDWriteTextFormat> calClockFormat_;
     ComPtr<IDWriteTextFormat> timeDashboardFormat_;
     ComPtr<IDWriteTextFormat> dateDashboardFormat_;
+    ComPtr<IDWriteTextFormat> watchNumeralFormat_;  // upright Arabic hour numerals (fixed dial size)
+    ComPtr<IDWriteTextFormat> watchRomanFormat_;    // radially rotated Roman hour numerals
     ComPtr<ID2D1SolidColorBrush> accentBrush_;
     ComPtr<ID2D1SolidColorBrush> redBrush_;
     ComPtr<ID2D1SolidColorBrush> textBrush_;
@@ -37296,6 +37846,12 @@ class Renderer {
     LinearGradientSlot depthGrad_;
     LinearGradientSlot trackGrad_;
     RadialGradientSlot bloomGrad_, clockHaze_, clockHalo_, clockFur_;
+    // Mechanical Watch dial brushes (cached stop collections; start/end or
+    // center/radius move per draw).
+    RadialGradientSlot watchShadowGrad_, watchBezelGrad_, watchBezelInnerGrad_, watchDialGrad_;
+    RadialGradientSlot watchSunGlowGrad_, watchSunDiscGrad_, watchSnowGlowGrad_;
+    RadialGradientSlot watchHubOuterGrad_, watchHubInnerGrad_, watchHubPinGrad_;
+    LinearGradientSlot watchCloudGrad_, watchDialStreakGrad_, watchFogGrad_;
     ComPtr<ID2D1PathGeometry> clockPaths_[9];
     ShapeEntry shapeCache_[kShapeCacheSize];
     uint64_t shapeClock_ = 0;
@@ -41311,23 +41867,17 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
                 const MediaContentPoint cp = MediaContentFromClient(xPos, yPos);
 
-                // Combined Calendar / Weather scene: Sky/Now chips switch the weather
-                // page as before; a click elsewhere on the card switches between the
-                // weather and calendar pages.
-                if (CurrentDashboardKind(settings) == TabKind::CalendarWeather && cp.valid) {
+                // Calendar and Weather are two independent scenes. Only the
+                // Weather scene uses the Sky/Now chips; clicks elsewhere on it
+                // (and any click on the Calendar scene) never change scenes.
+                if (cp.valid && CurrentDashboardKind(settings) == TabKind::Weather) {
                     const auto inRect = [&](const D2D1_RECT_F& r) {
                         return r.right > r.left && cp.x >= r.left && cp.x <= r.right && cp.y >= r.top && cp.y <= r.bottom;
                     };
-                    if (g_calendarWeatherPage == 0 && settings.weather &&
-                        NowSeconds() - g_weatherTabSeenAt.load(std::memory_order_relaxed) < 0.3 &&
+                    if (NowSeconds() - g_weatherTabSeenAt.load(std::memory_order_relaxed) < 0.3 &&
                         g_weatherTabSettled &&
                         (inRect(g_weatherChipHit) || inRect(g_weatherHeroHit))) {
                         g_weatherSkyPage = !g_weatherSkyPage;
-                        g_layoutDirty = true;
-                        return 0;
-                    }
-                    if (cp.x >= 0.0f && cp.y >= 0.0f && cp.x <= cp.width && cp.y <= cp.height) {
-                        g_calendarWeatherPage = g_calendarWeatherPage == 0 ? 1 : 0;
                         g_layoutDirty = true;
                         return 0;
                     }
@@ -44296,6 +44846,7 @@ static void SeedDefaults() {
     set(L"Modules.Volume", L"1");
     if (g_firstRun) set(L"Modules.WatchTab", L"1");
     if (g_firstRun) set(L"Modules.CalendarWeatherTab", L"1");
+    set(L"Modules.CalendarWeatherMode", L"both");
     set(L"Modules.CalendarShowTime", L"1");
     set(L"Modules.CalendarTab", L"1");
     // DeskPulse 1.1 modules and their per-module settings.
@@ -44308,7 +44859,7 @@ static void SeedDefaults() {
     set(L"Modules.TimerProfile", L"pomodoro");
     set(L"Modules.ClipboardTab", L"1");
     if (g_firstRun) set(L"Modules.FileTrayModule", L"1");
-    if (g_firstRun) set(L"Modules.TabOrder", L"watch,volume,hardware,bluetooth,calendarweather,timer,files,clipboard");
+    if (g_firstRun) set(L"Modules.TabOrder", L"watch,volume,hardware,bluetooth,calendar,weather,timer,files,clipboard");
     set(L"Modules.ClipboardSaveImages", L"1");
     set(L"Modules.ClipboardMaxItems", L"20");
     set(L"Modules.BtThresholdWarn", L"30");
@@ -44392,6 +44943,7 @@ static void RunV1ConfigMigration(bool firstRun) {
         if (store[L"Modules.CalendarWeatherTab"].empty()) {
             store[L"Modules.CalendarWeatherTab"] = (firstRun || legacyCombined) ? L"1" : L"0";
         }
+        if (store[L"Modules.CalendarWeatherMode"].empty()) store[L"Modules.CalendarWeatherMode"] = L"both";
         store[L"Modules.TabOrder"] = TabOrderToString(order);
         if (!oldScene.empty()) {
             const TabKind last = ParseTabKindToken(oldScene);

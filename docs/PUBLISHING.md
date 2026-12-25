@@ -1,10 +1,10 @@
-# Подготовка и публикация релиза DeskPulse V.1.1.1
+# Подготовка и публикация релиза DeskPulse V.1.1.2
 
 ## Публичный релиз
 
 Репозиторий проекта: <https://github.com/DeskHunt/DeskPulse>  
-Релиз: **DeskPulse 1.1.1**, техническая версия **`1.1.1`**, тег **`v1.1.1`**  
-Страница (после публикации): <https://github.com/DeskHunt/DeskPulse/releases/tag/v1.1.1>
+Релиз: **DeskPulse 1.1.2**, техническая версия **`1.1.2`**, тег **`v1.1.2`**  
+Страница: <https://github.com/DeskHunt/DeskPulse/releases/tag/v1.1.2>
 
 Новый релиз публикуется только после отдельного подтверждения пользователя.
 Пуш тега **никогда** не публикует релиз автоматически: workflow
@@ -27,34 +27,37 @@ Workflow публикации проверяет, что тег указывае
 ещё не создан, и только затем создаёт GitHub Release. Никакие теги не
 создаются и не перемещаются автоматически.
 
+Релиз 1.1.2 опубликован 25.12.2026 локальной командой `gh release create`
+после явного подтверждения пользователя.
+
 ## Версия и продуктовые имена
 
 Единый источник истины — `CMakeLists.txt`:
 
-- `project(DeskPulse VERSION 1.1.1)` — техническая версия;
-- `DESKPULSE_RELEASE_NAME "V.1.1.1"` — публичная метка `DeskPulse V.1.1.1`;
+- `project(DeskPulse VERSION 1.1.2)` — техническая версия;
+- `DESKPULSE_RELEASE_NAME "V.1.1.2"` — публичная метка `DeskPulse V.1.1.2`;
 - `DESKPULSE_OFFICIAL_REPO "DeskHunt/DeskPulse"` — официальный репозиторий
   для встроенного обновления;
 - `resources/DeskPulseVersion.h.in` → `build/DeskPulseVersion.h`:
   `DESKPULSE_PRODUCT_NAME`, `DESKPULSE_RELEASE_NAME`,
-  `DESKPULSE_VERSION_STRING` (`1.1.1`), `DESKPULSE_VERSION_MAJOR/MINOR/PATCH`,
-  `DESKPULSE_TAG` (`v1.1.1`), `DESKPULSE_OFFICIAL_REPO`;
-- `resources/DeskPulse.rc.in` → `VERSIONINFO`: FileVersion `1.1.1.0`,
-  ProductVersion `1.1.1`, ProductName `DeskPulse`;
+  `DESKPULSE_VERSION_STRING` (`1.1.2`), `DESKPULSE_VERSION_MAJOR/MINOR/PATCH`,
+  `DESKPULSE_TAG` (`v1.1.2`), `DESKPULSE_OFFICIAL_REPO`;
+- `resources/DeskPulse.rc.in` → `VERSIONINFO`: FileVersion `1.1.2.0`,
+  ProductVersion `1.1.2`, ProductName `DeskPulse`;
 - `src/wh_compat.h` (`WH_MOD_VERSION`) и окно настроек («Информация о
   программе», «Обновления») используют сгенерированный заголовок;
 - `build_installer.bat` читает версию из `CMakeLists.txt`
-  (резервное значение `1.1.1`).
+  (резервное значение `1.1.2`).
 
 ## Файлы релиза
 
-В разделе **Assets** релиза `v1.1.1` публикуются:
+В разделе **Assets** релиза `v1.1.2` публикуются:
 
 - **`DeskPulse.exe`** — готовая автономная программа для Windows x64
   (статически слинкованная CRT, без внешних DLL); именно этот файл
   встроенный updater загружает и устанавливает;
-- **`DeskPulse-Portable.zip`** — портативный комплект (EXE, документация,
-  лицензии, `SHA256SUMS.txt` комплекта);
+- **`DeskPulse-Portable.zip`** — портативный комплект (EXE, README, INSTALL,
+  CHANGELOG, LICENSE, docs, THIRD-PARTY-NOTICES.txt);
 - **`SHA256SUMS.txt`** — контрольные суммы SHA-256 файлов релиза, по одной
   строке на файл:
 
@@ -113,47 +116,57 @@ build\Release\DeskPulseCoreTests.exe
 `build\Release\DeskPulseUpdater.exe` (встроенный помощник) и
 `build\Release\DeskPulseCoreTests.exe` (CTest `DeskPulseCoreTests`,
 чистые проверки версий, выбора релиза, SHA-политики, PE, SRM, реестра сцен,
-выбора мониторов и уведомлений о заряде).
-`build_installer.bat` дополнительно готовит `dist\`.
+выбора мониторов, уведомлений о заряде, пары сцен Calendar/Weather, режимов
+Calendar / Weather, реестра профилей Watch и механизма углов стрелок).
+`build_installer.bat` дополнительно готовит `dist\` и архив
+`DeskPulse-Portable.zip`.
 
 ## Публикация на GitHub (только после отдельного подтверждения)
 
 ```bat
-gh release create v1.1.1 ^
+gh release create v1.1.2 ^
   dist\DeskPulse.exe ^
   dist\DeskPulse-Portable.zip ^
   dist\SHA256SUMS.txt ^
-  --repo DeskHunt/DeskPulse --title "DeskPulse 1.1.1" ^
-  --notes-file release\DeskPulse-V.1.1.1-Release-notes.md
+  --repo DeskHunt/DeskPulse --title "DeskPulse 1.1.2" ^
+  --notes-file release\DeskPulse-V.1.1.2-Release-notes.md
 ```
 
 Проверка опубликованного релиза:
 
 ```bat
-gh release view v1.1.1 --repo DeskHunt/DeskPulse
-gh release download v1.1.1 --repo DeskHunt/DeskPulse --dir verify --clobber
+gh release view v1.1.2 --repo DeskHunt/DeskPulse
+gh release download v1.1.2 --repo DeskHunt/DeskPulse --dir verify --clobber
 ```
 
 ## Проверка перед публикацией
 
-- Тег `v1.1.1` указывает на проверенный коммит; `CMakeLists.txt`,
-  `VERSIONINFO` EXE, окно «О программе» и updater показывают `1.1.1` /
-  `DeskPulse V.1.1.1`.
-- `DeskPulseCoreTests.exe` — 0 ошибок.
+- Тег `v1.1.2` указывает на проверенный коммит; `CMakeLists.txt`,
+  `VERSIONINFO` EXE, окно «О программе» и updater показывают `1.1.2` /
+  `DeskPulse V.1.1.2`.
+- `DeskPulseCoreTests.exe` — 436 проверок, 0 ошибок.
 - `DeskPulse.exe` запускается из пустой папки без DLL; `dumpbin /dependents`
   не содержит `VCRUNTIME140*`, `MSVCP140*`, `ucrtbase`; встроенный ресурс
-  `IDR_UPDATER_HELPER` присутствует.
-- Окно настроек: 11 вкладок (добавлена «Обновления»); все восемь сцен в
-  «Сцены» и «Сцены и порядок»; переключение страниц из контекстного меню и
-  трея не теряет несохранённый черновик; в multi-process режиме запрос
-  маршрутизируется процессу-владельцу трея по версионированному
-  `WM_COPYDATA`.
-- Контекстное меню: 8 сцен в пользовательском порядке, «Открыть сцену»
+  `IDR_UPDATER_HELPER` присутствует; файл не подписан.
+- Окно настроек: 11 вкладок; девять сцен в «Сцены» и «Сцены и порядок»;
+  Calendar и Weather стоят рядом (Calendar сразу перед Weather); переключение
+  страниц из контекстного меню и трея не теряет несохранённый черновик.
+- Контекстное меню: 9 сцен в пользовательском порядке, «Открыть сцену»
   (только для включённых), «Настройки…» (для всех), переключение
   включения; правый клик не двигает остров и не переключает сцену; меню
   использует `TPM_WORKAREA`.
-- Обновления: статусы, ручная проверка, месячный лимит, политика SHA-256,
-  установка с подтверждением и откат — по чек-листу из отчёта о
-  тестировании.
+- Calendar / Weather: режимы «Только календарь» (Calendar, Weather скрыта),
+  «Только погода» (Weather, Calendar скрыта), «Календарь + погода» (две
+  отдельные сцены Calendar → Weather); клик по календарю не переключает на
+  погоду; крупная дата не обрезается.
+- Watch: четыре механических стиля (Без цифр, Арабские цифры, Римские цифры,
+  С погодой); выбор через вертикальный выпадающий список; сохранение после
+  перезапуска; погодный циферблат использует общий кэш и не делает отдельных
+  запросов; при отсутствии данных — нейтральный штрих.
+- Основное: поле «Стиль острова» с вариантами Остров macOS, Остров Windows,
+  Вырез macOS, Вырез Windows; форма не зависит от темы; выбор сохраняется.
+- Все поля выбора открываются вертикальным списком: пункт применяется сразу,
+  текущий отмечен, повторный клик и клик вне списка закрывают список без
+  изменения значения; верхний пункт не перекрывается полем ввода города.
 - `SHA256SUMS.txt` релиза соответствует скачанным файлам; релиз не создан
   автоматически при пуше тега.

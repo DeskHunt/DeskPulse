@@ -4,6 +4,7 @@
 // version/JSON/URL/SHA/PE policy and monthly schedule rules.
 
 #include <windows.h>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -14,6 +15,9 @@
 #include "scene_registry.h"
 #include "srm.h"
 #include "updater_core.h"
+#include "watch_clock_style.h"
+#include "watch_mechanism.h"
+#include "calendar_weather_mode.h"
 
 namespace {
 
@@ -396,24 +400,42 @@ void TestMonthly() {
 
 void TestScenes() {
     using namespace DeskPulse::Scenes;
-    CHECK(kSceneCount == 8);
-    CHECK(kScenes.size() == 8);
+    CHECK(kSceneCount == 9);
+    CHECK(kScenes.size() == 9);
+    CHECK(kSceneCount == 9);
     CHECK(std::wstring(Def(Id::Watch).stableId) == L"watch");
     CHECK(std::wstring(Def(Id::Clipboard).stableId) == L"clipboard");
+    CHECK(std::wstring(Def(Id::Calendar).stableId) == L"calendar");
+    CHECK(std::wstring(Def(Id::Weather).stableId) == L"weather");
+    CHECK(Def(Id::Calendar).settingsPage == SettingsPage::CalendarWeather);
+    CHECK(Def(Id::Weather).settingsPage == SettingsPage::CalendarWeather);
+    CHECK(Def(Id::Calendar).toggleKey == Def(Id::Weather).toggleKey);
     CHECK(Def(Id::DeskTimer).settingsPage == SettingsPage::DeskTimer);
     CHECK(static_cast<int>(SettingsPage::Updates) == 10);
     CHECK(FindIndexByStableId(L"hardware") == static_cast<int>(Id::SystemMonitor));
+    CHECK(FindIndexByStableId(L"calendar") == static_cast<int>(Id::Calendar));
+    CHECK(FindIndexByStableId(L"weather") == static_cast<int>(Id::Weather));
     CHECK(FindIndexByStableId(L"nope") == -1);
     CHECK(IsSceneToggleKey(L"Modules.TimerModule"));
+    CHECK(IsSceneToggleKey(L"Modules.CalendarWeatherTab"));
     CHECK(!IsSceneToggleKey(L"Modules.Media"));
     for (int i = 0; i < kSceneCount; ++i) {
         CHECK(static_cast<int>(kScenes[static_cast<size_t>(i)].settingsPage) != static_cast<int>(SettingsPage::Main));
         CHECK(DefAt(i).id == static_cast<Id>(i));
     }
-    // Default order preserves the V.1 sequence.
+    // Default order: Watch first, Calendar then Weather adjacent, rest unchanged.
     const std::vector<Id> def = DefaultOrder();
-    CHECK(def.size() == 8);
-    CHECK(def[0] == Id::Watch && def[7] == Id::Clipboard);
+    CHECK(def.size() == 9);
+    CHECK(def[0] == Id::Watch && def[8] == Id::Clipboard);
+    CHECK(def[4] == Id::Calendar && def[5] == Id::Weather && def[6] == Id::DeskTimer);
+
+    // Mode visibility: calendar / weather / both.
+    CHECK(ModeShowsCalendar(L"calendar") && !ModeShowsWeather(L"calendar"));
+    CHECK(!ModeShowsCalendar(L"weather") && ModeShowsWeather(L"weather"));
+    CHECK(ModeShowsCalendar(L"both") && ModeShowsWeather(L"both"));
+    CHECK(ModeShowsScene(Id::Watch, L"calendar") && !ModeShowsScene(Id::Weather, L"calendar"));
+    CHECK(ModeShowsScene(Id::Calendar, L"weather") == false && ModeShowsScene(Id::Weather, L"weather"));
+    CHECK(ModeShowsScene(Id::Calendar, L"both") && ModeShowsScene(Id::Weather, L"both"));
 
     // Legacy order without "watch": Watch is prepended, removed tokens ignored.
     const std::vector<Id> legacy = ParseOrder(L"volume,airquality,hardware,transfers,lyrics,clipboard");
@@ -421,29 +443,41 @@ void TestScenes() {
     CHECK(legacy[1] == Id::Volume);
     CHECK(legacy[2] == Id::SystemMonitor);
     CHECK(legacy[3] == Id::Clipboard);
-    CHECK(legacy.size() == 8);
-    for (const SceneDef& d : kScenes) {  // every scene appears exactly once
-        CHECK(std::find(legacy.begin(), legacy.end(), d.id) != legacy.end());
+    CHECK(legacy.size() == 9);
+    for (Id id : def) {  // every registered scene appears exactly once
+        CHECK(std::count(legacy.begin(), legacy.end(), id) == 1);
     }
     // Watch is pinned first: user order of the other scenes is preserved,
     // duplicates collapse, missing scenes are appended in registry order.
     const std::vector<Id> custom = ParseOrder(L"clipboard,timer,clipboard,watch,volume");
-    CHECK(custom.size() == 8);
+    CHECK(custom.size() == 9);
     CHECK(custom[0] == Id::Watch);
     CHECK(custom[1] == Id::Clipboard && custom[2] == Id::DeskTimer && custom[3] == Id::Volume);
-    CHECK(custom[4] == Id::SystemMonitor);
-    CHECK(custom[5] == Id::Bluetooth && custom[6] == Id::CalendarWeather && custom[7] == Id::Files);
+    CHECK(custom[4] == Id::SystemMonitor && custom[5] == Id::Bluetooth);
+    CHECK(custom[6] == Id::Calendar && custom[7] == Id::Weather && custom[8] == Id::Files);
     CHECK(IsPinnedFirst(Id::Watch));
     CHECK(!CanMoveScene(Id::Watch));
     CHECK(CanMoveScene(Id::Volume) && CanMoveScene(Id::Clipboard));
+    CHECK(!IsCalendarWeather(Id::Volume) && IsCalendarWeather(Id::Calendar) && IsCalendarWeather(Id::Weather));
     // Saved order that puts Watch later is normalized back to the first slot.
     const std::vector<Id> normalized = ParseOrder(L"volume,clipboard,watch,files,timer,bluetooth,hardware,calendarweather");
     CHECK(normalized[0] == Id::Watch);
     CHECK(normalized[1] == Id::Volume && normalized[2] == Id::Clipboard && normalized[3] == Id::Files);
-    // Round-trip keeps Watch first.
+
+    // Legacy combined token expands to an adjacent Calendar -> Weather pair at
+    // the token's slot, even if Weather was written before Calendar.
+    const std::vector<Id> legacyCombined = ParseOrder(L"watch,volume,calendarweather,timer,files,clipboard");
+    CHECK(legacyCombined.size() == 9);
+    CHECK(legacyCombined[2] == Id::Calendar && legacyCombined[3] == Id::Weather && legacyCombined[4] == Id::DeskTimer);
+    const std::vector<Id> reversed = ParseOrder(L"watch,volume,weather,calendar,timer");
+    CHECK(reversed.size() == 9 && reversed[2] == Id::Calendar && reversed[3] == Id::Weather);
+    // Round-trip keeps Watch first and the pair adjacent in canonical order.
     const std::wstring serialized = SerializeOrder(custom);
     CHECK(serialized.rfind(L"watch,", 0) == 0);
+    CHECK(serialized.find(L"calendar,weather") != std::wstring::npos);
     CHECK(ParseOrder(serialized) == custom);
+    const std::wstring pairSerialized = SerializeOrder({Id::Weather, Id::Calendar, Id::Volume});
+    CHECK(pairSerialized.rfind(L"watch,calendar,weather,volume,", 0) == 0);
     // Serializing a partial order still emits Watch first.
     CHECK(SerializeOrder({Id::Clipboard, Id::Volume}).rfind(L"watch,clipboard,volume,", 0) == 0);
     // Empty raw gives the default order.
@@ -451,6 +485,10 @@ void TestScenes() {
     // Canonical tokens and aliases.
     CHECK(CanonicalIndexFromToken(L"  CLOCK ") == static_cast<int>(Id::Watch));
     CHECK(CanonicalIndexFromToken(L"filetray") == static_cast<int>(Id::Files));
+    CHECK(CanonicalIndexFromToken(L"calendar") == static_cast<int>(Id::Calendar));
+    CHECK(CanonicalIndexFromToken(L"weather") == static_cast<int>(Id::Weather));
+    CHECK(CanonicalIndexFromToken(L"calendarweather") == static_cast<int>(Id::Calendar));
+    CHECK(CanonicalIndexFromToken(L"calendar-weather") == static_cast<int>(Id::Calendar));
     CHECK(CanonicalIndexFromToken(L"transfers") == -1);
     CHECK(CanonicalIndexFromToken(L"airquality") == -1);
 }
@@ -697,6 +735,86 @@ void TestMonitorLayout() {
     CHECK(s.indices.empty() && s.roleIndex == static_cast<size_t>(-1) && !s.fallback);
 }
 
+void TestCalendarWeatherModes() {
+    using namespace DeskPulse::CalendarWeather;
+    CHECK(Parse(L"") == Mode::Combined);
+    CHECK(Parse(L"both") == Mode::Combined);
+    CHECK(Parse(L"calendar") == Mode::Calendar);
+    CHECK(Parse(L"CALENDAR") == Mode::Calendar);
+    CHECK(Parse(L"weather") == Mode::Weather);
+    CHECK(Parse(L"Weather") == Mode::Weather);
+    CHECK(Parse(L"bogus") == Mode::Combined);
+    CHECK(StableId(Mode::Calendar) == std::wstring(L"calendar"));
+    CHECK(StableId(Mode::Weather) == std::wstring(L"weather"));
+    CHECK(StableId(Mode::Combined) == std::wstring(L"both"));
+    for (Mode m : {Mode::Calendar, Mode::Weather, Mode::Combined}) CHECK(Parse(StableId(m)) == m);
+}
+
+void TestWatchClockStyles() {
+    using namespace DeskPulse::WatchClock;
+    CHECK(Parse(L"") == Style::None);
+    CHECK(Parse(L"none") == Style::None);
+    CHECK(Parse(L"arabic") == Style::Arabic);
+    CHECK(Parse(L"ARABIC") == Style::Arabic);
+    CHECK(Parse(L"roman") == Style::Roman);
+    CHECK(Parse(L"Weather") == Style::Weather);
+    CHECK(Parse(L"weather ") == Style::None);      // no trimming of corrupt values
+    CHECK(Parse(L"unknown") == Style::None);       // corrupt value -> existing default
+    CHECK(Parse(L"4") == Style::None);
+    CHECK(StableId(Style::None) == std::wstring(L"none"));
+    CHECK(StableId(Style::Arabic) == std::wstring(L"arabic"));
+    CHECK(StableId(Style::Roman) == std::wstring(L"roman"));
+    CHECK(StableId(Style::Weather) == std::wstring(L"weather"));
+    for (Style s : {Style::None, Style::Arabic, Style::Roman, Style::Weather}) {
+        CHECK(Parse(StableId(s)) == s);            // stored value round-trips
+    }
+
+    // Extensible profile registry: stable IDs grouped into collections.
+    CHECK(kProfileCount == 4);
+    CHECK(kCollectionCount == 1);
+    CHECK(CollectionExists(L"mechanical"));
+    CHECK(!CollectionExists(L"missing"));
+    CHECK(ProfilesInCollection(L"mechanical") == kProfileCount);
+    CHECK(ProfilesInCollection(L"missing") == 0);
+    CHECK(DefaultProfile().face == Style::None);
+    CHECK(std::wstring(DefaultId()) == L"none");
+    CHECK(std::wstring(NormalizeId(L"")) == L"none");
+    CHECK(std::wstring(NormalizeId(L"garbage")) == L"none");
+    CHECK(std::wstring(NormalizeId(L"weather")) == L"weather");
+    CHECK(!UsesWeather(L"none") && !UsesWeather(L"arabic") && !UsesWeather(L"roman"));
+    CHECK(UsesWeather(L"weather"));
+    CHECK(!UsesWeather(L"missing"));
+    for (size_t i = 0; i < kProfileCount; ++i) {
+        const Profile& p = kProfiles[i];
+        CHECK(FindProfile(p.id) == &p);
+        CHECK(CollectionExists(p.collectionId));
+        CHECK(std::wstring(NormalizeId(p.id)) == p.id);
+        CHECK(Resolve(p.id).face == p.face);
+        CHECK(UsesWeather(p.id) == p.usesWeather);
+    }
+}
+
+void TestWatchMechanism() {
+    using namespace DeskPulse::WatchMechanism;
+    auto closeEnough = [](float a, float b) { return std::fabs(a - b) < 0.0005f; };
+    const HandAngles noon = AnglesFor(12, 0, 0);
+    CHECK(closeEnough(noon.hour, 0.0f) && closeEnough(noon.minute, 0.0f) && closeEnough(noon.second, 0.0f));
+    const HandAngles night = AnglesFor(0, 0, 0);
+    CHECK(closeEnough(night.hour, 0.0f));
+    const HandAngles three = AnglesFor(3, 0, 0);
+    CHECK(closeEnough(three.hour, kPi * 0.5f));
+    const HandAngles halfPastSix = AnglesFor(6, 30, 15);
+    const float sixMinutes = 30.0f + 15.0f / 60.0f;
+    CHECK(closeEnough(halfPastSix.hour, (6.0f + sixMinutes / 60.0f) / 12.0f * 2.0f * kPi));
+    CHECK(closeEnough(halfPastSix.minute, sixMinutes / 60.0f * 2.0f * kPi));
+    CHECK(closeEnough(halfPastSix.second, kPi * 0.5f));
+    const HandAngles quarter = AnglesFor(15, 45, 30);
+    const float quarterMinutes = 45.0f + 30.0f / 60.0f;
+    CHECK(closeEnough(quarter.hour, (3.0f + quarterMinutes / 60.0f) / 12.0f * 2.0f * kPi));
+    CHECK(closeEnough(quarter.minute, quarterMinutes / 60.0f * 2.0f * kPi));
+    CHECK(closeEnough(quarter.second, kPi));
+}
+
 }  // namespace
 
 int main() {
@@ -712,6 +830,9 @@ int main() {
     TestStatusTexts();
     TestBatteryAlerts();
     TestMonitorLayout();
+    TestCalendarWeatherModes();
+    TestWatchClockStyles();
+    TestWatchMechanism();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

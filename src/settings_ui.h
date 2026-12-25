@@ -33,6 +33,7 @@
 #include "autostart.h"
 #include "DeskPulseVersion.h"
 #include "scene_registry.h"
+#include "watch_clock_style.h"
 #include "updater.h"
 
 namespace Scenes = DeskPulse::Scenes;
@@ -246,6 +247,15 @@ inline const ShapeOption kShapes[] = {
     {L"winnotch", L"Вырез", L"Windows", true},
 };
 constexpr int kShapeCount = 4;
+// User-visible option names for the General tab "Стиль острова" dropdown.
+// The same four values are persisted in Appearance.ShapeStyle (independent of
+// the colour theme) and remain available from the island's context menu.
+inline const NamedOption kShapeOptions[] = {
+    {L"pill",     L"Остров macOS"},
+    {L"w11",      L"Остров Windows"},
+    {L"notch",    L"Вырез macOS"},
+    {L"winnotch", L"Вырез Windows"},
+};
 
 // Island mode and position options shared by the Settings dropdowns and the
 // island's existing persisted keys (Appearance.StripMode / Appearance.Position).
@@ -281,7 +291,8 @@ inline const TabRowDef* TabRowsData() {
         {Scenes::Def(Scenes::Id::Volume).stableId, Scenes::Def(Scenes::Id::Volume).title, Scenes::Def(Scenes::Id::Volume).toggleKey},
         {Scenes::Def(Scenes::Id::SystemMonitor).stableId, Scenes::Def(Scenes::Id::SystemMonitor).title, Scenes::Def(Scenes::Id::SystemMonitor).toggleKey},
         {Scenes::Def(Scenes::Id::Bluetooth).stableId, Scenes::Def(Scenes::Id::Bluetooth).title, Scenes::Def(Scenes::Id::Bluetooth).toggleKey},
-        {Scenes::Def(Scenes::Id::CalendarWeather).stableId, Scenes::Def(Scenes::Id::CalendarWeather).title, Scenes::Def(Scenes::Id::CalendarWeather).toggleKey},
+        {Scenes::Def(Scenes::Id::Calendar).stableId, Scenes::Def(Scenes::Id::Calendar).title, Scenes::Def(Scenes::Id::Calendar).toggleKey},
+        {Scenes::Def(Scenes::Id::Weather).stableId, Scenes::Def(Scenes::Id::Weather).title, Scenes::Def(Scenes::Id::Weather).toggleKey},
         {Scenes::Def(Scenes::Id::DeskTimer).stableId, Scenes::Def(Scenes::Id::DeskTimer).title, Scenes::Def(Scenes::Id::DeskTimer).toggleKey},
         {Scenes::Def(Scenes::Id::Files).stableId, Scenes::Def(Scenes::Id::Files).title, Scenes::Def(Scenes::Id::Files).toggleKey},
         {Scenes::Def(Scenes::Id::Clipboard).stableId, Scenes::Def(Scenes::Id::Clipboard).title, Scenes::Def(Scenes::Id::Clipboard).toggleKey},
@@ -299,19 +310,58 @@ inline const TabRowDef* FindRowDef(const std::wstring& kind) {
 }
 inline bool IsVisibleKind(const std::wstring& kind) { return FindRowDef(kind) != nullptr; }
 
+inline std::wstring ActiveCalendarWeatherModeStr() {
+    return GetStr(L"Modules.CalendarWeatherMode", L"both");
+}
+
+inline bool IsCalendarWeatherKind(const std::wstring& kind) {
+    return kind == L"calendar" || kind == L"weather";
+}
+
+inline bool SceneKindShownInMode(const std::wstring& kind) {
+    if (kind == L"calendar") return Scenes::ModeShowsCalendar(ActiveCalendarWeatherModeStr());
+    if (kind == L"weather") return Scenes::ModeShowsWeather(ActiveCalendarWeatherModeStr());
+    return true;
+}
+
 inline std::wstring CanonicalSceneToken(std::wstring token) {
     const int idx = Scenes::CanonicalIndexFromToken(std::move(token));
     return idx < 0 ? std::wstring() : std::wstring(Scenes::DefAt(idx).stableId);
 }
 
-// All eight scene kinds in the saved order, including disabled scenes so their
-// position is remembered while they are hidden from the visible order list.
+// All registered scenes in the saved order (Calendar and Weather are always
+// adjacent, Calendar first), including disabled/hidden scenes so their slots
+// are remembered while they are not listed.
 inline std::vector<std::wstring> FullTabOrderFromStore() {
     std::vector<std::wstring> out;
     for (Scenes::Id id : Scenes::ParseOrder(GetStr(L"Modules.TabOrder", L""))) {
         out.emplace_back(Scenes::Def(id).stableId);
     }
     return out;
+}
+
+// Keeps the Calendar -> Weather pair adjacent in a string scene order, at the
+// position of the first Calendar/Weather token.
+inline void NormalizeSceneOrderPair(std::vector<std::wstring>& order) {
+    std::vector<std::wstring> out;
+    out.reserve(order.size() + 2);
+    bool inserted = false;
+    for (const std::wstring& kind : order) {
+        if (IsCalendarWeatherKind(kind)) {
+            if (!inserted) {
+                out.emplace_back(L"calendar");
+                out.emplace_back(L"weather");
+                inserted = true;
+            }
+            continue;
+        }
+        out.push_back(kind);
+    }
+    if (!inserted) {
+        out.emplace_back(L"calendar");
+        out.emplace_back(L"weather");
+    }
+    order.swap(out);
 }
 
 // ── colours ──────────────────────────────────────────────────────────────────
@@ -413,12 +463,13 @@ inline RowUi g_rows[kRowCount];
 inline int g_visibleRowCount = 0;
 inline std::vector<std::wstring> g_sceneOrder;
 
-// Open dropdown list (Background / Theme / Island mode / Island position).
-enum class DropKind { None, Backdrop, Theme, IslandMode, IslandPosition, MonitorMode, MonitorChoice };
+// Open dropdown lists: the Main-page selectors share one engine with the
+// generic Choice rows of every other settings page.
+enum class DropKind { None, Backdrop, Theme, IslandMode, IslandPosition, MonitorMode, MonitorChoice, IslandShape, GenericChoice };
 inline DropKind g_dropOpen = DropKind::None;
 inline std::vector<MonitorOption> g_monitorOptions;  // refreshed from cached monitor list
 constexpr float kRowsTopDip = 194.0f;
-constexpr float kRowHDip = 40.0f;
+constexpr float kRowHDip = 36.0f;  // up to 9 scene rows (Calendar + Weather in combined mode) fit above the reset button
 constexpr float kContentTopDip = 76.0f;
 constexpr float kFooterReserveDip = 68.0f;
 constexpr float kMainContentBottomDip = 972.0f;
@@ -474,18 +525,21 @@ struct PageRow {
     std::wstring value;
     bool checked = false;
     int number = 0;
+    int choiceIndex = 0;  // currently selected index for PageRowType::Choice (safe fallback = default option)
     int minV = 0, maxV = 100, step = 1;
     bool danger = false;
     bool compact = false;   // shorter row (disk checkboxes / bulk buttons)
     std::vector<std::wstring> options;
     std::vector<std::wstring> optionLabels;
     D2D1_RECT_F rect{};
+    D2D1_RECT_F choiceRect{};
     D2D1_RECT_F minusRect{};
     D2D1_RECT_F plusRect{};
     D2D1_RECT_F cbRect{};
     D2D1_RECT_F editRect{};
 };
 inline std::vector<PageRow> g_pageRows;
+inline PageRow g_dropChoiceRow;  // snapshot of the generic Choice row whose dropdown is open
 
 inline int GenericRowId(int row, int sub = 0) { return 500 + row * 10 + sub; }
 inline int PageTabId(int page) { return 400 + page; }
@@ -501,7 +555,7 @@ inline POINT g_mouse{-1, -1};
 // layout rects, in physical pixels
 inline D2D1_RECT_F g_rcCardAppearance{}, g_rcCardStyle{}, g_rcCardSystem{}, g_rcCardInfo{};
 inline D2D1_RECT_F g_rcCardTabs{}, g_rcCardIsland{};
-inline D2D1_RECT_F g_rcBackdrop{}, g_rcTheme{}, g_rcIslandMode{}, g_rcIslandPosition{};
+inline D2D1_RECT_F g_rcBackdrop{}, g_rcTheme{}, g_rcIslandShape{}, g_rcIslandMode{}, g_rcIslandPosition{};
 inline D2D1_RECT_F g_rcMonitorMode{}, g_rcMonitorChoice{};
 inline bool g_rcMonitorChoiceVisible = false;
 inline bool g_monitorFallbackActive = false;
@@ -523,7 +577,7 @@ inline bool InRect(const D2D1_RECT_F& r, int x, int y) {
 // hit ids
 enum : int {
     ID_NONE = 0,
-    ID_BACKDROP_FIELD, ID_THEME_FIELD,
+    ID_BACKDROP_FIELD, ID_THEME_FIELD, ID_ISLAND_SHAPE_FIELD,
     ID_SAVE, ID_CLOSE, ID_TOPMOST, ID_AUTOSTART, ID_MEDIA, ID_CALTIME, ID_RESET,
     ID_SWATCH_BASE = 200,
     ID_SHAPE_BASE = 250,
@@ -625,10 +679,18 @@ inline void BuildPageRows() {
         PageRow r; r.type = PageRowType::Choice; r.action = PageAction::Cycle;
         r.key = key; r.label = label; r.options = std::move(ids); r.optionLabels = std::move(labels);
         const std::wstring cur = GetStr(key, def);
-        r.value = cur;
+        int selected = -1;
         for (size_t i = 0; i < r.options.size(); ++i) {
-            if (r.options[i] == cur) { r.value = r.optionLabels[i]; break; }
+            if (_wcsicmp(r.options[i].c_str(), cur.c_str()) == 0) { selected = static_cast<int>(i); break; }
         }
+        if (selected < 0) {
+            for (size_t i = 0; i < r.options.size(); ++i) {
+                if (_wcsicmp(r.options[i].c_str(), def) == 0) { selected = static_cast<int>(i); break; }
+            }
+        }
+        if (selected < 0) selected = 0;
+        r.choiceIndex = selected;
+        r.value = selected >= 0 && selected < static_cast<int>(r.optionLabels.size()) ? r.optionLabels[static_cast<size_t>(selected)] : cur;
         g_pageRows.push_back(std::move(r));
     };
     auto button = [&](PageAction action, const wchar_t* label, bool danger = false) {
@@ -646,11 +708,18 @@ inline void BuildPageRows() {
 
     switch (g_page) {
         case PageScenes:
-            for (const Scenes::SceneDef& def : Scenes::kScenes) {
-                if (def.id == Scenes::Id::Watch) {
-                    toggle(def.toggleKey, L"Watch (закреплена первой)", def.defaultEnabled);
-                } else {
-                    toggle(def.toggleKey, def.title, def.defaultEnabled);
+            {
+                const std::wstring mode = ActiveCalendarWeatherModeStr();
+                for (const Scenes::SceneDef& def : Scenes::kScenes) {
+                    // Calendar and Weather are separate registered scenes; the
+                    // mode only hides the inactive one. Both share the master
+                    // Calendar / Weather scene toggle.
+                    if (Scenes::IsCalendarWeather(def.id) && !Scenes::ModeShowsScene(def.id, mode)) continue;
+                    if (def.id == Scenes::Id::Watch) {
+                        toggle(def.toggleKey, L"Watch (закреплена первой)", def.defaultEnabled);
+                    } else {
+                        toggle(def.toggleKey, def.title, def.defaultEnabled);
+                    }
                 }
             }
             info(L"Watch — закреплённая первая сцена: её можно отключить, но нельзя переместить ниже. Отключённая сцена скрывается из списка «Сцены и порядок», не участвует в переключении и не запускается в интерфейсе; её настройки и данные сохраняются.");
@@ -659,12 +728,26 @@ inline void BuildPageRows() {
             break;
         case PageWatch:
             info(L"Watch — закреплённая первая сцена, когда включена; её можно отключить на вкладке «Сцены».\nПри появлении медиаплеера Media Control вставляется сразу после Watch, не заменяя её.");
+            {
+                // Global analog Watch dial style. Options come from the
+                // extensible WatchClock profile registry (collections +
+                // profiles); the persisted value is the profile ID. Unknown
+                // stored IDs display and use the safe default profile.
+                std::vector<std::wstring> ids, labels;
+                for (size_t i = 0; i < DeskPulse::WatchClock::kProfileCount; ++i) {
+                    ids.emplace_back(DeskPulse::WatchClock::kProfiles[i].id);
+                    labels.emplace_back(DeskPulse::WatchClock::kProfiles[i].label);
+                }
+                choice(L"Modules.ClockStyle", L"Стиль часов", std::move(ids), std::move(labels),
+                       DeskPulse::WatchClock::DefaultId());
+            }
             toggle(L"Modules.ShowSeconds", L"Показывать секунды", false);
             choice(L"Modules.ClockFormat", L"Формат времени",
                    {L"system", L"24h", L"12h"},
                    {L"Как в Windows", L"24 часа", L"12 часов"}, L"system");
             toggle(L"Modules.DateFirst", L"Показывать дату перед временем", false);
             toggle(L"Modules.MediaPillClock", L"Показывать время в свёрнутой медиа-пилюле", false);
+            info(L"Стиль часов меняет только аналоговый циферблат Watch. «С погодой» использует общий погодный сервис и кеш и не включает и не выключает сцену «Календарь / Погода».");
             break;
         case PageVolume:
             info(L"Громкость меняется кликом по шкале или перетаскиванием ползунка. Во время перетаскивания сцена остаётся на месте и не переключается.");
@@ -718,13 +801,17 @@ inline void BuildPageRows() {
             info(L"Устройства, не сообщающие заряд, показываются как «Неизвестно».");
             break;
         case PageCalendarWeather:
+            choice(L"Modules.CalendarWeatherMode", L"Режим сцены",
+                   {L"calendar", L"weather", L"both"},
+                   {L"Только календарь", L"Только погода", L"Календарь + погода"}, L"both");
             edit(L"Modules.WeatherCity", L"Город для погоды");
             toggle(L"Modules.CalendarShowTime", L"Показывать время в календаре");
             toggle(L"Modules.WeatherFahrenheit", L"Температура в градусах Фаренгейта", false);
             choice(L"Modules.WeatherAnimation", L"Анимация погоды",
                    {L"all", L"expanded", L"off"},
                    {L"Везде", L"Только в раскрытой сцене", L"Отключена"}, L"all");
-            info(L"Calendar / Weather — одна сцена.\nНажмите на карточку, чтобы переключиться между погодой и календарём; кнопка Sky/Now открывает вторую страницу погоды.");
+            info(L"«Только календарь» — отдельная сцена Calendar, сцена Weather скрыта.\n«Только погода» — отдельная сцена Weather, сцена Calendar скрыта.\n«Календарь + погода» — две отдельные сцены: Calendar, сразу за ней Weather.\nРежим общий для всех мониторов, сохраняется после перезапуска и не меняет стиль часов Watch.");
+            info(L"Погодная сцена и погодный циферблат Watch используют один общий погодный модуль и кэш.\nВключение сцен целиком — переключатель «Calendar / Weather» на вкладке «Сцены».");
             break;
         case PageDeskTimer:
             choice(L"Modules.TimerProfile", L"Профиль",
@@ -824,6 +911,8 @@ inline void BuildPageRows() {
             g_genericEditRect = r.editRect;
             g_genericEditKey = r.key;
             g_genericEditActive = true;
+        } else if (r.type == PageRowType::Choice) {
+            r.choiceRect = D2D1::RectF(right - P(330.0f), px.top + P(4.0f), right - P(12.0f), px.bottom - P(4.0f));
         }
         y += hDip + (r.compact ? 1.0f : 5.0f);
     }
@@ -918,13 +1007,15 @@ inline void HandleGenericClick(int rowIndex, int sub) {
             PushSetting(L"Modules.HardwareDiskDrive", L"none");
             break;
         case PageAction::Cycle: {
-            if (r.options.empty()) break;
-            size_t cur = 0;
-            const std::wstring curId = GetStr(r.key.c_str(), L"");
-            for (size_t i = 0; i < r.options.size(); ++i) if (r.options[i] == curId) { cur = i; break; }
-            const std::wstring next = r.options[(cur + 1) % r.options.size()];
-            if (r.key == L"Modules.TimerProfile") ApplyTimerProfile(next);
-            else PushSetting(r.key.c_str(), next);
+            // Choice rows never cycle on click: every click on the selector
+            // opens the shared vertical dropdown, where the user picks one of
+            // the visible options. (Repeat clicks on the field close the open
+            // list through the dropdown hit-test path, without changing it.)
+            if (r.type != PageRowType::Choice || r.options.empty()) break;
+            g_dropChoiceRow = r;
+            g_dropOpen = DropKind::GenericChoice;
+            g_hot = 0;
+            if (g_wnd) InvalidateRect(g_wnd, nullptr, FALSE);
             break;
         }
         case PageAction::Number: {
@@ -1235,13 +1326,7 @@ inline void ComputeLayout() {
     }
 
     g_rcOpacity = MainRc(42, 268, 530, 296);
-    for (int i = 0; i < kShapeCount; ++i) {
-        const int col = i % 2;
-        const int row = i / 2;
-        const float left = 42.0f + static_cast<float>(col) * 250.0f;
-        const float top = 368.0f + static_cast<float>(row) * 42.0f;
-        g_shapeCards[i] = MainRc(left, top, left + 236.0f, top + 34.0f);
-    }
+    g_rcIslandShape = MainRc(42, 368, 530, 400);
 
     g_rcVolume = MainRc(42, 535, 530, 565);
     g_rcTopmost = MainRc(36, 574, 538, 604);
@@ -1285,7 +1370,7 @@ inline bool IsPinnedSceneKind(const std::wstring& kind) {
 inline void BuildVisibleRows() {
     g_visibleRowCount = 0;
     for (const std::wstring& kind : g_sceneOrder) {
-        if (!IsSceneActiveKind(kind) || g_visibleRowCount >= kRowCount) continue;
+        if (!IsSceneActiveKind(kind) || !SceneKindShownInMode(kind) || g_visibleRowCount >= kRowCount) continue;
         const TabRowDef* def = FindRowDef(kind);
         RowUi& row = g_rows[g_visibleRowCount++];
         row = RowUi{};
@@ -1297,6 +1382,7 @@ inline void BuildVisibleRows() {
 }
 
 inline void WriteVisibleOrder() {
+    NormalizeSceneOrderPair(g_sceneOrder);
     std::wstring joined;
     for (const std::wstring& kind : g_sceneOrder) {
         if (!IsVisibleKind(kind)) continue;
@@ -1320,10 +1406,41 @@ inline void MoveRow(int from, int to) {
     visible.reserve(static_cast<size_t>(g_visibleRowCount));
     for (int i = 0; i < g_visibleRowCount; ++i) visible.push_back(g_rows[i].kind);
     const std::wstring moved = visible[static_cast<size_t>(from)];
-    visible.erase(visible.begin() + from);
-    visible.insert(visible.begin() + to, moved);
+
+    int posCalendar = -1, posWeather = -1;
+    for (int i = 0; i < g_visibleRowCount; ++i) {
+        if (visible[static_cast<size_t>(i)] == L"calendar") posCalendar = i;
+        if (visible[static_cast<size_t>(i)] == L"weather") posWeather = i;
+    }
+    if (posCalendar >= 0 && posWeather >= 0) {
+        // Combined Calendar + Weather mode shows both scenes; they move as one
+        // locked block so Calendar always stays immediately before Weather.
+        const int pairStart = std::min(posCalendar, posWeather);
+        int target = to;
+        if (moved == L"calendar" && to == posCalendar + 1 && to == posWeather) target = to + 1;  // pair down
+        else if (moved == L"weather" && to == posWeather - 1 && to == posCalendar) target = to - 1;  // pair up
+        int blockTarget = target > pairStart ? target - 1 : target;
+        const int maxStart = g_visibleRowCount - 2;
+        blockTarget = std::max(0, std::min(blockTarget, maxStart));
+        if (watchPinnedFirst && blockTarget < 1) blockTarget = 1;
+        if (blockTarget == pairStart) return;
+        std::vector<std::wstring> withoutPair;
+        withoutPair.reserve(visible.size() - 2);
+        for (const std::wstring& kind : visible) {
+            if (!IsCalendarWeatherKind(kind)) withoutPair.push_back(kind);
+        }
+        withoutPair.insert(withoutPair.begin() + blockTarget, L"calendar");
+        withoutPair.insert(withoutPair.begin() + blockTarget + 1, L"weather");
+        visible.swap(withoutPair);
+    } else {
+        // Single visible Calendar/Weather scene (other mode): move it normally;
+        // the hidden partner follows via NormalizeSceneOrderPair below.
+        visible.erase(visible.begin() + from);
+        visible.insert(visible.begin() + to, moved);
+    }
+
     // Put the reordered active kinds back into the slots they occupy in the
-    // full scene order; disabled scenes keep their slots untouched.
+    // full scene order; disabled/hidden scenes keep their slots untouched.
     std::vector<size_t> activeSlots;
     for (size_t i = 0; i < g_sceneOrder.size(); ++i) {
         if (IsSceneActiveKind(g_sceneOrder[i])) activeSlots.push_back(i);
@@ -1331,15 +1448,16 @@ inline void MoveRow(int from, int to) {
     for (size_t i = 0; i < activeSlots.size() && i < visible.size(); ++i) {
         g_sceneOrder[activeSlots[i]] = visible[i];
     }
+    NormalizeSceneOrderPair(g_sceneOrder);
     BuildVisibleRows();
     WriteVisibleOrder();
 }
 
 inline void ResetVisibleOrder() {
-    static const wchar_t* kDefaultVisible[kRowCount] = {L"watch", L"volume", L"hardware", L"bluetooth",
-                                                       L"calendarweather", L"timer", L"files", L"clipboard"};
     g_sceneOrder.clear();
-    for (int i = 0; i < kRowCount; ++i) g_sceneOrder.emplace_back(kDefaultVisible[i]);
+    for (Scenes::Id id : Scenes::DefaultOrder()) {
+        g_sceneOrder.emplace_back(Scenes::Def(id).stableId);
+    }
     BuildVisibleRows();
     WriteVisibleOrder();
 }
@@ -1373,6 +1491,21 @@ inline void SelectShape(int index) {
     PushSetting(L"Appearance.ShapeStyle", kShapes[index].id);
 }
 
+// Shape currently shown in Settings: the stored Appearance.ShapeStyle, with
+// legacy W11/Notch override fallback and the same bottom-position fallback the
+// island renderer applies (top-edge cutouts fall back to their island form).
+inline int EffectiveShapeIndex() {
+    std::wstring shape = GetStr(L"Appearance.ShapeStyle", L"");
+    if (shape.empty()) {
+        if (GetInt(L"W11StyleOverride", -1) == 1) shape = L"w11";
+        else if (GetInt(L"NotchStyleOverride", -1) == 1) shape = L"notch";
+        else shape = L"pill";
+    }
+    int index = ShapeIndexFromValue(shape);
+    if (ShapeDisabled(index)) index = (index == 3) ? 1 : 0;
+    return index;
+}
+
 inline void LoadUiFromStore() {
     g_loading = true;
     g_backdropIndex = FindOption(kBackdrops, kBackdropCount, GetStr(L"Themes.BackdropMaterial", L"blur"), 0);
@@ -1388,15 +1521,7 @@ inline void LoadUiFromStore() {
         g_opacity = override >= 0 ? override : GetInt(L"Appearance.PillOpacity", 100);
         g_opacity = std::clamp(g_opacity, 40, 100);
     }
-    {
-        std::wstring shape = GetStr(L"Appearance.ShapeStyle", L"");
-        if (shape.empty()) {
-            if (GetInt(L"W11StyleOverride", -1) == 1) shape = L"w11";
-            else if (GetInt(L"NotchStyleOverride", -1) == 1) shape = L"notch";
-            else shape = L"pill";
-        }
-        g_shapeIndex = ShapeIndexFromValue(shape);
-    }
+    g_shapeIndex = EffectiveShapeIndex();
     const int vol = GetSystemVolumePercent();
     g_volume = vol >= 0 ? vol : 50;
     g_topmost = GetBool(L"Appearance.AlwaysOnTop", true);
@@ -1449,7 +1574,9 @@ inline void ApplyExternalSetting(const std::wstring& key, const std::wstring& va
     } else if (key == L"Appearance.ShapeStyle") {
         g_shapeIndex = ShapeIndexFromValue(value);
         if (g_wnd) InvalidateRect(g_wnd, nullptr, FALSE);
-    } else if (IsSceneToggleKey(key) || key == L"Modules.TabOrder") {
+    } else if (IsSceneToggleKey(key) || key == L"Modules.TabOrder" || key == L"Modules.CalendarWeatherMode") {
+        // A mode change swaps the Calendar / Weather slot between its
+        // registered Calendar, Weather and combined scene forms.
         LoadRowsFromStore();
         if (g_wnd) InvalidateRect(g_wnd, nullptr, FALSE);
     }
@@ -1542,6 +1669,8 @@ inline D2D1_RECT_F DropdownFieldRect(DropKind kind) {
     if (kind == DropKind::IslandPosition) return g_rcIslandPosition;
     if (kind == DropKind::MonitorMode) return g_rcMonitorMode;
     if (kind == DropKind::MonitorChoice) return g_rcMonitorChoice;
+    if (kind == DropKind::IslandShape) return g_rcIslandShape;
+    if (kind == DropKind::GenericChoice) return g_dropChoiceRow.choiceRect;
     return D2D1::RectF();
 }
 inline int DropdownCount() {
@@ -1551,6 +1680,8 @@ inline int DropdownCount() {
     if (g_dropOpen == DropKind::IslandPosition) return kIslandPositionCount;
     if (g_dropOpen == DropKind::MonitorMode) return kMonitorModeCount;
     if (g_dropOpen == DropKind::MonitorChoice) return static_cast<int>(g_monitorOptions.size());
+    if (g_dropOpen == DropKind::IslandShape) return kShapeCount;
+    if (g_dropOpen == DropKind::GenericChoice) return static_cast<int>(g_dropChoiceRow.optionLabels.size());
     return 0;
 }
 inline const NamedOption* DropdownOptions() {
@@ -1559,7 +1690,8 @@ inline const NamedOption* DropdownOptions() {
     if (g_dropOpen == DropKind::IslandMode) return kIslandModes;
     if (g_dropOpen == DropKind::IslandPosition) return kIslandPositions;
     if (g_dropOpen == DropKind::MonitorMode) return kMonitorModes;
-    return nullptr;  // MonitorChoice uses g_monitorOptions
+    if (g_dropOpen == DropKind::IslandShape) return kShapeOptions;
+    return nullptr;  // MonitorChoice uses g_monitorOptions; GenericChoice uses its own row labels
 }
 inline int DropdownSelected() {
     if (g_dropOpen == DropKind::Backdrop) return g_backdropIndex;
@@ -1574,6 +1706,11 @@ inline int DropdownSelected() {
     }
     if (g_dropOpen == DropKind::MonitorMode) return MonitorSingleMode() ? 1 : 0;
     if (g_dropOpen == DropKind::MonitorChoice) return EffectiveMonitorOptionIndex();
+    if (g_dropOpen == DropKind::IslandShape) return EffectiveShapeIndex();
+    if (g_dropOpen == DropKind::GenericChoice) {
+        const int count = DropdownCount();
+        return std::clamp(g_dropChoiceRow.choiceIndex, 0, std::max(0, count - 1));
+    }
     return 0;
 }
 inline bool DropdownListRect(D2D1_RECT_F* out) {
@@ -1659,6 +1796,19 @@ inline void ChooseDropdownItem(int idx) {
                 PushSetting(L"Appearance.MonitorId", id);
             }
         }
+    } else if (g_dropOpen == DropKind::IslandShape) {
+        if (idx >= 0 && idx < kShapeCount && !ShapeDisabled(idx)) {
+            SelectShape(idx);
+        }
+    } else if (g_dropOpen == DropKind::GenericChoice) {
+        if (idx >= 0 && idx < static_cast<int>(g_dropChoiceRow.options.size())) {
+            const std::wstring key = g_dropChoiceRow.key;
+            const std::wstring id = g_dropChoiceRow.options[static_cast<size_t>(idx)];
+            if (!key.empty()) {
+                if (key == L"Modules.TimerProfile") ApplyTimerProfile(id);
+                else PushSetting(key.c_str(), id);
+            }
+        }
     }
     CloseDropdown();
 }
@@ -1721,6 +1871,8 @@ inline int HitTest(int x, int y) {
             }
             if (r.type == PageRowType::Edit) return ID_NONE;  // handled by the native edit control
             if (r.type == PageRowType::Info) return ID_NONE;
+            // Choice rows open their dropdown only from the selector field.
+            if (r.type == PageRowType::Choice) return InRect(r.choiceRect, x, y) ? GenericRowId(i, 0) : ID_NONE;
             return GenericRowId(i, 0);
         }
         return ID_NONE;
@@ -1738,13 +1890,11 @@ inline int HitTest(int x, int y) {
     if (InRect(g_rcOffsetYPlus, x, y)) return ID_OFFSET_Y_PLUS;
     if (InRect(g_rcBackdrop, x, y)) return ID_BACKDROP_FIELD;
     if (InRect(g_rcTheme, x, y)) return ID_THEME_FIELD;
+    if (InRect(g_rcIslandShape, x, y)) return ID_ISLAND_SHAPE_FIELD;
     for (int i = 0; i < kAccentCount; ++i) {
         if (InRect(g_swatches[i], x, y)) return ID_SWATCH_BASE + i;
     }
     if (InRect(g_rcOpacity, x, y)) return ID_OPACITY;
-    for (int i = 0; i < kShapeCount; ++i) {
-        if (InRect(g_shapeCards[i], x, y)) return ShapeDisabled(i) ? ID_NONE : ID_SHAPE_BASE + i;
-    }
     if (InRect(g_rcVolume, x, y)) return ID_VOLUME;
     if (InRect(g_rcTopmost, x, y)) return ID_TOPMOST;
     if (InRect(g_rcAutostart, x, y)) return ID_AUTOSTART;
@@ -1803,6 +1953,11 @@ inline void HandleClick(int id, int x, int y) {
         g_hot = 0;
         return;
     }
+    if (id == ID_ISLAND_SHAPE_FIELD) {
+        g_dropOpen = (g_dropOpen == DropKind::IslandShape) ? DropKind::None : DropKind::IslandShape;
+        g_hot = 0;
+        return;
+    }
     if (id == ID_ISLAND_MODE_FIELD) {
         g_dropOpen = (g_dropOpen == DropKind::IslandMode) ? DropKind::None : DropKind::IslandMode;
         g_hot = 0;
@@ -1830,7 +1985,6 @@ inline void HandleClick(int id, int x, int y) {
     if (id == ID_OFFSET_Y_MINUS) { AdjustIslandOffset(L"Appearance.OffsetY", -5, -200, 400); return; }
     if (id == ID_OFFSET_Y_PLUS) { AdjustIslandOffset(L"Appearance.OffsetY", 5, -200, 400); return; }
     if (id >= ID_SWATCH_BASE && id < ID_SWATCH_BASE + kAccentCount) { SelectAccent(id - ID_SWATCH_BASE); return; }
-    if (id >= ID_SHAPE_BASE && id < ID_SHAPE_BASE + kShapeCount) { SelectShape(id - ID_SHAPE_BASE); return; }
     if (id == ID_OPACITY || id == ID_VOLUME) {
         g_activeSlider = id;
         SetCapture(g_wnd);
@@ -1874,7 +2028,7 @@ inline void UpdateEditGeometry(HWND hwnd) {
     }
     if (g_edit) ShowWindow(g_edit, SW_HIDE);
     if (g_edit2) {
-        if (g_genericEditActive && g_genericEditRect.right > g_genericEditRect.left) {
+        if (g_genericEditActive && g_dropOpen == DropKind::None && g_genericEditRect.right > g_genericEditRect.left) {
             const int x = static_cast<int>(std::lround(g_genericEditRect.left + P(2.0f)));
             const int y = static_cast<int>(std::lround(g_genericEditRect.top + P(1.5f)));
             const int w = static_cast<int>(std::lround(g_genericEditRect.right - g_genericEditRect.left - P(4.0f)));
@@ -1974,7 +2128,8 @@ inline void DrawDropdownList() {
     const int count = DropdownCount();
     const NamedOption* opts = DropdownOptions();
     const bool dynamicMonitors = (g_dropOpen == DropKind::MonitorChoice);
-    if ((!opts && !dynamicMonitors) || count <= 0) return;
+    const bool genericChoice = (g_dropOpen == DropKind::GenericChoice);
+    if ((!opts && !dynamicMonitors && !genericChoice) || count <= 0) return;
     const float pad = P(4.0f), itemH = P(30.0f);
     const D2D1_RECT_F shadow = D2D1::RectF(list.left, list.top + P(4.0f), list.right, list.bottom + P(4.0f));
     FillRRect(shadow, P(10.0f), C(0x000000, g_lightTheme ? 0.22f : 0.45f));
@@ -1982,20 +2137,32 @@ inline void DrawDropdownList() {
     StrokeRRect(list, P(10.0f), C(kColFieldBorder), std::max(1.0f, P(1.0f)));
     const int current = DropdownSelected();
     const D2D1_COLOR_F accent = AccentColor();
+    // Pass 1: item backgrounds.
     for (int i = 0; i < count; ++i) {
         const D2D1_RECT_F item = D2D1::RectF(list.left + pad, list.top + pad + i * itemH,
                                              list.right - pad, list.top + pad + (i + 1) * itemH);
+        const bool disabledOption = (g_dropOpen == DropKind::IslandShape) && ShapeDisabled(i);
         const bool selected = (i == current);
         const bool hot = (g_hot == ID_DROPDOWN_ITEM_BASE + i);
-        if (hot) FillRRect(item, P(7.0f), C(kColFieldHover));
-        else if (selected) FillRRect(item, P(7.0f), C(kAccents[g_accentIndex].rgb, 0.15f));
-        const wchar_t* optionLabel = dynamicMonitors
-            ? g_monitorOptions[static_cast<size_t>(i)].label.c_str()
-            : opts[i].label;
-        DrawTxt(optionLabel, g_fmtBodyMid.Get(),
+        if (hot && !disabledOption) FillRRect(item, P(7.0f), C(kColFieldHover));
+        else if (selected && !disabledOption) FillRRect(item, P(7.0f), C(kAccents[g_accentIndex].rgb, 0.15f));
+    }
+    // Pass 2: labels and the current-choice check mark. Kept separate from the
+    // backgrounds so every label (including the first row, adjacent to the
+    // dropdown shadow) is always painted on top of all item fills.
+    for (int i = 0; i < count; ++i) {
+        const D2D1_RECT_F item = D2D1::RectF(list.left + pad, list.top + pad + i * itemH,
+                                             list.right - pad, list.top + pad + (i + 1) * itemH);
+        const bool disabledOption = (g_dropOpen == DropKind::IslandShape) && ShapeDisabled(i);
+        const bool selected = (i == current);
+        std::wstring optionText;
+        if (dynamicMonitors) optionText = g_monitorOptions[static_cast<size_t>(i)].label;
+        else if (genericChoice) optionText = g_dropChoiceRow.optionLabels[static_cast<size_t>(i)];
+        else optionText = opts[i].label;
+        DrawTxt(optionText, g_fmtBodyMid.Get(),
                 D2D1::RectF(item.left + P(12.0f), item.top, item.right - P(30.0f), item.bottom),
-                selected ? accent : C(kColText));
-        if (selected) {
+                disabledOption ? C(kColMuted, 0.45f) : (selected ? accent : C(kColText)));
+        if (selected && !disabledOption) {
             const float cx = item.right - P(18.0f), cy = (item.top + item.bottom) * 0.5f;
             const float sw = std::max(1.6f, P(2.0f));
             DrawLineC({cx - P(4.5f), cy + P(0.3f)}, {cx - P(1.2f), cy + P(3.6f)}, accent, sw);
@@ -2056,8 +2223,9 @@ inline void DrawGenericPage(const D2D1_COLOR_F& accent) {
         if (r.type == PageRowType::Toggle) {
             DrawCheckbox(r.checked, true, r.cbRect, accent);
         } else if (r.type == PageRowType::Choice) {
-            const D2D1_RECT_F box = D2D1::RectF(r.rect.right - P(330.0f), r.rect.top + P(4.0f), r.rect.right - P(12.0f), r.rect.bottom - P(4.0f));
-            const bool hot = sectionHot;
+            const D2D1_RECT_F box = r.choiceRect;
+            const bool open = g_dropOpen == DropKind::GenericChoice && g_dropChoiceRow.key == r.key;
+            const bool hot = sectionHot || open;
             FillRRect(box, P(8.0f), C(hot ? kColFieldHover : kColField));
             StrokeRRect(box, P(8.0f), hot ? accent : C(kColFieldBorder), std::max(1.0f, P(hot ? 1.4f : 1.0f)));
             DrawTxt(r.value, g_fmtBodyMid.Get(),
@@ -2183,40 +2351,10 @@ inline void Paint(HWND hwnd) {
     DrawCard(g_rcCardStyle);
     {
         DrawTxt(L"Стиль острова", g_fmtH2.Get(), MainRc(42, 336, 530, 358), C(kColText));
-        for (int i = 0; i < kShapeCount; ++i) {
-            const D2D1_RECT_F& card = g_shapeCards[i];
-            const bool disabled = ShapeDisabled(i);
-            const bool selected = (g_shapeIndex == i) && !disabled;
-            const bool hot = (g_hot == ID_SHAPE_BASE + i) && !disabled;
-            const float a = disabled ? 0.42f : 1.0f;
-            FillRRect(card, P(8.0f), selected ? C(kAccents[g_accentIndex].rgb, 0.16f)
-                                              : C(hot ? kColFieldHover : kColField, a));
-            StrokeRRect(card, P(8.0f), selected ? accent : (hot ? D2D1::ColorF(accent.r, accent.g, accent.b, 0.7f) : C(kColFieldBorder, a)),
-                        std::max(1.0f, P(selected ? 1.8f : 1.0f)));
-            const D2D1_RECT_F prev = D2D1::RectF(card.left + P(8.0f), card.top + P(5.0f),
-                                                 card.left + P(46.0f), card.bottom - P(5.0f));
-            FillRRect(prev, P(4.0f), C(kColFieldHover, a));
-            const float pcx = (prev.left + prev.right) * 0.5f;
-            const float pcy = (prev.top + prev.bottom) * 0.5f;
-            const D2D1_COLOR_F sil = C(kColText, disabled ? 0.5f : 0.92f);
-            if (i == 0) {
-                FillRRect(D2D1::RectF(pcx - P(11.5f), pcy - P(4.5f), pcx + P(11.5f), pcy + P(4.5f)), P(4.5f), sil);
-            } else if (i == 1) {
-                const D2D1_RECT_F b = D2D1::RectF(pcx - P(11.5f), pcy - P(6.5f), pcx + P(11.5f), pcy + P(6.5f));
-                FillRRect(b, P(2.5f), sil);
-                FillRRect(D2D1::RectF(pcx - P(7.0f), pcy - P(1.5f), pcx - P(1.5f), pcy + P(2.0f)), P(0.8f), C(kColFieldHover, a));
-                FillRRect(D2D1::RectF(pcx + P(1.5f), pcy - P(1.5f), pcx + P(7.0f), pcy + P(2.0f)), P(0.8f), C(kColFieldHover, a));
-            } else {
-                FillNotchPreview(D2D1::RectF(pcx - P(12.0f), prev.top - P(1.0f), pcx + P(12.0f), prev.top + P(10.0f)),
-                                 i == 2 ? P(5.0f) : P(1.6f), sil);
-            }
-            const std::wstring label = disabled
-                ? (std::wstring(kShapes[i].line1) + L" · недоступно")
-                : (std::wstring(kShapes[i].line1) + L" " + kShapes[i].line2);
-            DrawTxt(label, g_fmtSmallBold.Get(),
-                    D2D1::RectF(card.left + P(54.0f), card.top, card.right - P(8.0f), card.bottom),
-                    C(kColText, a));
-        }
+        DrawSelectorField(g_rcIslandShape, kShapeOptions[EffectiveShapeIndex()].label,
+                          g_dropOpen == DropKind::IslandShape, g_hot == ID_ISLAND_SHAPE_FIELD);
+        DrawTxt(L"Форма острова не зависит от цветовой темы.", g_fmtSmallMid.Get(),
+                MainRc(42, 412, 530, 434), C(kColMuted));
     }
 
     // ── 4. Система ──────────────────────────────────────────────────────────
