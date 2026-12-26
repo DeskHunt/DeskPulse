@@ -12,11 +12,17 @@
 // The active alert is independent from the threshold state:
 //  - Warning / Low stay active until the user hovers the island (acknowledged)
 //    and then leaves it; they are never cleared by time or by the next poll;
-//  - Critical stays active until charging is confirmed for that device;
+//  - Critical stays active until charging is explicitly confirmed for that
+//    device or the battery recovers above the threshold + hysteresis;
 //  - hovering, clicking or leaving never clears Critical;
-//  - charging (explicit system hint, or two consecutive rising readings when no
-//    hint exists) clears the active alert and re-arms every level for the next
-//    discharge cycle.
+//  - charging is confirmed ONLY by an explicit source hint. Unknown never
+//    infers charging from a rising percentage (growth, reconnect and low level
+//    are not charging evidence); an explicit Charging clears the active alert
+//    and re-arms every level for the next discharge cycle.
+//
+// An active alert that is no longer true (percent recovered 2+ points above
+// its threshold) is cleared as stale even when no charging status exists; this
+// is a battery-level recovery, not a charging claim.
 //
 // This header has no Win32/WinRT dependencies so it can be tested directly.
 
@@ -36,7 +42,7 @@ enum class Level : int {
 };
 
 enum class ChargingHint : int {
-    Unknown = 0,      // no reliable system flag: infer from sustained rising readings
+    Unknown = 0,      // no explicit status: never inferred from percent changes
     NotCharging = 1,  // system explicitly reports discharging / not charging
     Charging = 2,     // system explicitly reports charging
 };
@@ -81,8 +87,7 @@ inline unsigned LevelBit(Level level) {
 
 struct DeviceState {
     int lastPercent = -1;
-    int upwardStreak = 0;          // consecutive strictly rising readings
-    bool charging = false;         // confirmed (explicitly or by sustained rise)
+    bool charging = false;         // confirmed only by an explicit Charging hint
     unsigned notifiedMask = 0;     // levels already handled in this discharge cycle
     // Threshold value for which each notifiedMask bit was recorded. If the
     // user changes a threshold, that level is re-evaluated against the new
@@ -110,31 +115,19 @@ inline UpdateResult Update(DeviceState& state, int percent, const Thresholds& th
     UpdateResult result;
     if (percent < 0 || percent > 100) return result;  // missing/invalid reading
 
-    const int previous = state.lastPercent;
     const bool wasCharging = state.charging;
 
     // ── Charging detection ──────────────────────────────────────────────────
-    // An explicit system flag always wins. Without one, a single upward jump
-    // is not trusted (noise or a bad reading could raise the percentage once);
-    // two consecutive rising readings confirm charging. Once confirmed it stays
-    // confirmed on flat readings and ends when the battery starts falling or
-    // the system explicitly reports not charging.
+    // Only an explicit source can confirm charging. Unknown covers devices for
+    // which Windows exposes no charging status: a rising percentage (which can
+    // be a noisy report or a user charging the device) is not proof, so the
+    // state stays Unknown and any old explicit charging confirmation expires.
     if (hint == ChargingHint::Charging) {
         state.charging = true;
-        state.upwardStreak = 0;
     } else if (hint == ChargingHint::NotCharging) {
         state.charging = false;
-        state.upwardStreak = 0;
-    } else if (previous >= 0) {
-        if (percent > previous) {
-            if (state.upwardStreak < 1000) ++state.upwardStreak;
-            if (state.upwardStreak >= 2) state.charging = true;
-        } else if (percent < previous) {
-            state.upwardStreak = 0;
-            state.charging = false;
-        } else {
-            state.upwardStreak = 0;  // flat reading breaks a rising streak
-        }
+    } else {
+        state.charging = false;
     }
     result.newlyCharging = state.charging && !wasCharging;
 
@@ -173,6 +166,23 @@ inline UpdateResult Update(DeviceState& state, int percent, const Thresholds& th
         if (percent >= threshold + 2) {
             state.notifiedMask &= ~bit;
             state.notifiedThreshold[i] = 0;
+        }
+    }
+
+    // ── A recovered level invalidates a stale active alert ──────────────────
+    // No charging status is invented here: if the battery is already 2+ points
+    // above the active alert's threshold, that warning is simply no longer
+    // true (e.g. the user swapped/charged the battery while the status is
+    // unavailable) and must not stay stuck on screen.
+    if (state.activeLevel != Level::None) {
+        const int activeThreshold = ThresholdFor(state.activeLevel, thresholds);
+        if (percent >= activeThreshold + 2) {
+            result.clearedAlert = true;
+            result.clearedCritical = state.activeLevel == Level::Critical;
+            result.activeChanged = true;
+            state.activeLevel = Level::None;
+            state.activePercent = -1;
+            state.acknowledged = false;
         }
     }
 

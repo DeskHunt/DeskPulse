@@ -1,4 +1,4 @@
-// DeskPulse core unit tests (no network, no UI, deterministic).
+﻿// DeskPulse core unit tests (no network, no UI, deterministic).
 // Covers the pure parts of V.1.1/1.1.1: scene registry, monitor selection
 // policy (stable id / fallback), SRM policy/scheduler, battery alerts, updater
 // version/JSON/URL/SHA/PE policy and monthly schedule rules.
@@ -7,10 +7,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
 #include "battery_alert.h"
+#include "battery_core.h"
+#include "bluetooth_battery_status.h"
 #include "monitor_layout.h"
 #include "scene_registry.h"
 #include "srm.h"
@@ -559,17 +562,19 @@ void TestBatteryAlerts() {
     CHECK(!ClearAcknowledged(s));
     CHECK(s.activeLevel == Level::Critical);
 
-    // A single upward spike is not "confirmed charging": Critical stays.
+    // Rising percentage is NOT charging evidence when the source is Unknown:
+    // no charging flag, no alert, but the active alert is cleared only as a
+    // stale recovery above threshold + hysteresis, never as "charging".
     r = Update(s, 20, t);
-    CHECK(!r.clearedAlert && !s.charging && s.activeLevel == Level::Critical);
+    CHECK(!s.charging && !r.newlyCharging);
+    CHECK(r.clearedAlert && r.clearedCritical && s.activeLevel == Level::None);
     r = Update(s, 19, t);
-    CHECK(!s.charging && s.activeLevel == Level::Critical);
-    // Two consecutive rising readings confirm charging: Critical clears.
+    CHECK(!s.charging && !r.newlyCharging && !r.alertRaised);
+    // Even two consecutive rising readings do not confirm charging.
     r = Update(s, 20, t);
-    CHECK(!s.charging && s.activeLevel == Level::Critical);
+    CHECK(!s.charging && !r.newlyCharging);
     r = Update(s, 21, t);
-    CHECK(s.charging && r.clearedAlert && r.clearedCritical);
-    CHECK(s.activeLevel == Level::None);
+    CHECK(!s.charging && !r.newlyCharging);
     // While charging no threshold fires, even when the level is below one.
     DeviceState sc;
     const Thresholds tw = EffectiveThresholds(50, 15, 5);
@@ -673,17 +678,22 @@ void TestBatteryAlerts() {
     r = Update(s11, 43, t);
     CHECK(r.alertRaised && r.newLevel == Level::Warning);
 
-    // Flat readings keep a previously confirmed charging state, a falling
-    // reading ends it.
+    // Explicit charging stays while the source keeps reporting Charging on
+    // flat readings; a later Unknown (lost/stale confirmation) clears it.
     DeviceState s9;
     Update(s9, 45, t);
     Update(s9, 5, t);
-    Update(s9, 6, t);
-    Update(s9, 7, t);
-    CHECK(s9.charging && s9.activeLevel == Level::None);
-    r = Update(s9, 7, t);
+    r = Update(s9, 6, t, ChargingHint::Charging);
+    CHECK(s9.charging && r.newlyCharging && s9.activeLevel == Level::None);
+    r = Update(s9, 7, t, ChargingHint::Charging);
     CHECK(s9.charging && !r.alertRaised && s9.activeLevel == Level::None);
-    r = Update(s9, 6, t);
+    r = Update(s9, 7, t, ChargingHint::Charging);
+    CHECK(s9.charging && !r.newlyCharging);
+    r = Update(s9, 7, t, ChargingHint::Unknown);
+    CHECK(!s9.charging && !r.newlyCharging);
+    r = Update(s9, 7, t, ChargingHint::Charging);
+    CHECK(s9.charging && r.newlyCharging);
+    r = Update(s9, 6, t, ChargingHint::NotCharging);
     CHECK(!s9.charging);
 }
 
@@ -805,6 +815,480 @@ void TestWatchClockStyles() {
     }
 }
 
+void TestBatteryCore() {
+    using namespace DeskPulse::BatteryCore;
+
+    // Power status mapping: desktop without battery is absent, never 0%.
+    const Reading desktop = ParsePowerStatus(1, 128, 255, -1);
+    CHECK(!desktop.present);
+    CHECK(!desktop.HasReliableTime());
+    CHECK(!ParsePowerStatus(1, 255, 255, -1).present);
+    CHECK(!ParsePowerStatus(0, 128, 100, 3600).present);
+
+    // Laptop on battery with a Windows time estimate.
+    const Reading onBattery = ParsePowerStatus(0, 2, 35, 3600);
+    CHECK(onBattery.present);
+    CHECK(onBattery.status == Status::OnBattery);
+    CHECK(onBattery.percent == 35);
+    CHECK(onBattery.secondsRemaining == 3600);
+    CHECK(onBattery.HasReliableTime());
+
+    // Charging / plugged in: no remaining-time estimate is shown.
+    const Reading charging = ParsePowerStatus(1, 8, 50, 1800);
+    CHECK(charging.present);
+    CHECK(charging.status == Status::Charging);
+    CHECK(charging.percent == 50);
+    CHECK(charging.charging);
+    CHECK(!charging.HasReliableTime());
+    const Reading plugged = ParsePowerStatus(1, 1, 100, -1);
+    CHECK(plugged.present);
+    CHECK(plugged.status == Status::PluggedIn);
+    CHECK(!plugged.HasReliableTime());
+    const Reading unknown = ParsePowerStatus(255, 0, 50, -1);
+    CHECK(unknown.present);
+    CHECK(unknown.status == Status::Unknown);
+    CHECK(!unknown.HasReliableTime());
+
+    // Unknown percent/time stay unknown; absurd >7d estimates are not shown.
+    const Reading noPercent = ParsePowerStatus(0, 2, 255, -1);
+    CHECK(noPercent.present);
+    CHECK(noPercent.status == Status::OnBattery);
+    CHECK(noPercent.percent == -1);
+    CHECK(!noPercent.HasReliableTime());
+    const Reading hugeTime = ParsePowerStatus(0, 2, 80, kMaxReliableSeconds + 1);
+    CHECK(!hugeTime.HasReliableTime());
+    CHECK(ParsePowerStatus(0, 2, 80, kMaxReliableSeconds).HasReliableTime());
+    CHECK(ParsePowerStatus(0, 2, 80, 0).secondsRemaining == 0);
+    CHECK(!ParsePowerStatus(0, 2, 80, 0).HasReliableTime());
+
+    // Threshold validation / clamping.
+    CHECK(ClampLowThreshold(0) == 5);
+    CHECK(ClampLowThreshold(4) == 5);
+    CHECK(ClampLowThreshold(20) == 20);
+    CHECK(ClampLowThreshold(50) == 50);
+    CHECK(ClampLowThreshold(51) == 50);
+    CHECK(ClampCriticalThreshold(20, 10) == 10);
+    CHECK(ClampCriticalThreshold(20, 30) == 19);   // strictly below low
+    CHECK(ClampCriticalThreshold(20, 0) == 1);
+    CHECK(ClampCriticalThreshold(5, 10) == 4);     // smallest allowed low -> max critical 4
+    CHECK(ClampCriticalThreshold(50, 30) == 25);   // critical upper bound 25
+    const NotifySettings normalized = NormalizeSettings({true, 99, true, 99, false, false});
+    CHECK(normalized.lowThreshold == 50);
+    CHECK(normalized.criticalThreshold == 25);
+
+    // Low/critical warnings: once per cycle, critical dominates a single-step crossing.
+    NotifySettings ns;
+    ns.lowThreshold = 20;
+    ns.criticalThreshold = 10;
+    ns.lowEnabled = true;
+    ns.criticalEnabled = true;
+    ns.notifyChargerConnected = false;
+    ns.notifyChargerDisconnected = false;
+    Notifier n;
+    auto feed = [&](Status st, int pct, int sec = -1) {
+        Reading r;
+        r.present = true;
+        r.status = st;
+        r.percent = pct;
+        r.charging = st == Status::Charging;
+        r.acOnline = st == Status::Charging || st == Status::PluggedIn;
+        r.secondsRemaining = sec;
+        return n.Update(r, ns);
+    };
+    Events e = feed(Status::OnBattery, 25);
+    CHECK(!e.Any());
+    CHECK(!feed(Status::OnBattery, 21).low);
+    e = feed(Status::OnBattery, 20);
+    CHECK(e.low && !e.critical && !e.chargerDisconnected && !e.chargerConnected);
+    CHECK(!n.LowArmed());
+    CHECK(n.CriticalArmed());
+    CHECK(!feed(Status::OnBattery, 19).Any());
+    CHECK(!feed(Status::OnBattery, 11).Any());
+    e = feed(Status::OnBattery, 10);
+    CHECK(e.critical && !e.low);
+    CHECK(!n.CriticalArmed());
+    CHECK(!feed(Status::OnBattery, 9).Any());
+    CHECK(!feed(Status::OnBattery, 5).Any());
+
+    // Charging above each threshold + hysteresis re-arms that level; just below does not.
+    CHECK(!feed(Status::Charging, 14).Any());
+    CHECK(!n.LowArmed());
+    CHECK(!n.CriticalArmed());
+    CHECK(!feed(Status::Charging, 15).Any());
+    CHECK(n.CriticalArmed());
+    CHECK(!n.LowArmed());
+    CHECK(!feed(Status::Charging, 24).Any());
+    CHECK(!n.LowArmed());
+    CHECK(n.CriticalArmed());
+    CHECK(!feed(Status::Charging, 25).Any());
+    CHECK(n.LowArmed());
+    CHECK(n.CriticalArmed());
+
+    // A new discharge cycle re-arms both levels.
+    e = feed(Status::OnBattery, 16);
+    CHECK(e.low && !e.critical);
+    e = feed(Status::OnBattery, 8);
+    CHECK(e.critical && !e.low);
+    e = feed(Status::Charging, 12);   // plug in (not enough to re-arm by hysteresis)
+    CHECK(!e.Any());
+    CHECK(!n.CriticalArmed());
+    e = feed(Status::OnBattery, 12);  // new cycle at 12%: low warning can appear again
+    CHECK(e.low && !e.critical);
+    e = feed(Status::OnBattery, 10);  // critical has its own distinct warning
+    CHECK(e.critical && !e.low);
+    CHECK(!n.CriticalArmed());
+
+    // A one-step jump across both thresholds emits only the distinct critical warning.
+    Notifier jump;
+    auto feedJump = [&](Status st, int pct) {
+        Reading r;
+        r.present = true;
+        r.status = st;
+        r.percent = pct;
+        r.charging = st == Status::Charging;
+        r.acOnline = st == Status::Charging || st == Status::PluggedIn;
+        return jump.Update(r, ns);
+    };
+    CHECK(!feedJump(Status::OnBattery, 30).Any());
+    e = feedJump(Status::OnBattery, 8);
+    CHECK(e.critical && !e.low);
+
+    // Critical disabled: low still works; low disabled: critical still works.
+    NotifySettings lowOff = ns;
+    lowOff.lowEnabled = false;
+    Notifier lowOffNotifier;
+    {
+        Reading r; r.present = true; r.status = Status::OnBattery; r.percent = 15;
+        e = lowOffNotifier.Update(r, lowOff);
+        CHECK(!e.low && !e.critical);
+        r.percent = 9;
+        e = lowOffNotifier.Update(r, lowOff);
+        CHECK(e.critical && !e.low);
+    }
+    NotifySettings critOff = ns;
+    critOff.criticalEnabled = false;
+    Notifier critOffNotifier;
+    {
+        Reading r; r.present = true; r.status = Status::OnBattery; r.percent = 15;
+        e = critOffNotifier.Update(r, critOff);
+        CHECK(e.low && !e.critical);
+        r.percent = 5;
+        e = critOffNotifier.Update(r, critOff);
+        CHECK(!e.Any());
+    }
+
+    // Charger connect/disconnect toggles are independent and need a baseline.
+    NotifySettings charger = ns;
+    charger.notifyChargerConnected = true;
+    charger.notifyChargerDisconnected = true;
+    charger.lowEnabled = false;
+    charger.criticalEnabled = false;
+    Notifier cn;
+    auto feedCharger = [&](Status st) {
+        Reading r;
+        r.present = true;
+        r.status = st;
+        r.percent = 70;
+        r.charging = st == Status::Charging;
+        r.acOnline = st == Status::Charging || st == Status::PluggedIn;
+        return cn.Update(r, charger);
+    };
+    CHECK(!feedCharger(Status::PluggedIn).Any());     // first reading: baseline only
+    e = feedCharger(Status::OnBattery);
+    CHECK(e.chargerDisconnected && !e.chargerConnected && !e.low && !e.critical);
+    CHECK(!feedCharger(Status::OnBattery).Any());
+    e = feedCharger(Status::Charging);
+    CHECK(e.chargerConnected && !e.chargerDisconnected);
+    CHECK(!feedCharger(Status::Charging).Any());
+    charger.notifyChargerConnected = false;
+    charger.notifyChargerDisconnected = false;
+    CHECK(!feedCharger(Status::OnBattery).Any());     // toggles off: no charger events
+    e = feedCharger(Status::PluggedIn);
+    CHECK(!e.Any());
+
+    // Absent battery resets state and emits nothing; a later battery is a fresh cycle.
+    {
+        Reading absent;
+        e = cn.Update(absent, charger);
+        CHECK(!e.Any());
+        CHECK(!cn.LowArmed() == false);
+        Reading r; r.present = true; r.status = Status::OnBattery; r.percent = 5;
+        e = cn.Update(r, ns);
+        CHECK(e.critical && !e.low);  // ns low=20, crit=10: critical dominates a fresh cycle at 5%
+    }
+
+    // Deferred-event relevance (Do Not Disturb flush checks).
+    const Reading lowReading = ParsePowerStatus(0, 2, 18, -1);
+    CHECK(EventStillRelevant(true, false, false, false, lowReading, ns));
+    CHECK(!EventStillRelevant(false, true, false, false, lowReading, ns));
+    CHECK(!EventStillRelevant(true, false, false, false, charging, ns));
+    CHECK(EventStillRelevant(false, true, false, false, ParsePowerStatus(0, 2, 9, -1), ns));
+    NotifySettings lowDisabled = ns;
+    lowDisabled.lowEnabled = false;
+    CHECK(!EventStillRelevant(true, false, false, false, lowReading, lowDisabled));
+    NotifySettings chargerRelevant = ns;
+    chargerRelevant.notifyChargerConnected = true;
+    chargerRelevant.notifyChargerDisconnected = true;
+    CHECK(EventStillRelevant(false, false, true, false, charging, chargerRelevant));
+    CHECK(!EventStillRelevant(false, false, true, false, charging, ns));
+    CHECK(EventStillRelevant(false, false, false, true, onBattery, chargerRelevant));
+    CHECK(!EventStillRelevant(false, false, false, true, onBattery, ns));
+    CHECK(!EventStillRelevant(true, false, false, false, desktop, ns));
+}
+
+void TestBluetoothBatteryStatus() {
+    using namespace DeskPulse::BluetoothBattery;
+    auto eq = [](const wchar_t* a, const wchar_t* b) { return std::wcscmp(a, b) == 0; };
+
+    // All five UI labels from the TZ.
+    CHECK(eq(ChargeStatusLabel(false, ChargeState::Unknown), L"Нет данных о батарее"));
+    CHECK(eq(ChargeStatusLabel(false, ChargeState::Charging), L"Нет данных о батарее"));
+    CHECK(eq(ChargeStatusLabel(true, ChargeState::Unknown), L"Статус зарядки неизвестен"));
+    CHECK(eq(ChargeStatusLabel(true, ChargeState::Charging), L"Заряжается"));
+    CHECK(eq(ChargeStatusLabel(true, ChargeState::NotCharging), L"Не заряжается"));
+    CHECK(eq(ChargeStatusLabel(true, ChargeState::Full), L"Заряд полный"));
+
+    // Only explicit values from the source become a charge state.
+    const StatusReading charging = FromWindowsBatteryStatus(3);
+    CHECK(charging.state == ChargeState::Charging && charging.recognized);
+    CHECK(charging.source == StatusSource::WindowsBatteryApi && charging.rawStatus == 3);
+    const StatusReading discharging = FromWindowsBatteryStatus(1);
+    CHECK(discharging.state == ChargeState::NotCharging && discharging.recognized);
+    const StatusReading idle = FromWindowsBatteryStatus(2);
+    CHECK(idle.state == ChargeState::NotCharging && idle.recognized);
+    CHECK(idle.state != ChargeState::Full);  // Idle is not proof of a full charge
+    const StatusReading notPresent = FromWindowsBatteryStatus(0);
+    CHECK(notPresent.state == ChargeState::Unknown && !notPresent.recognized);
+    const StatusReading unknownRaw = FromWindowsBatteryStatus(99);
+    CHECK(unknownRaw.state == ChargeState::Unknown && !unknownRaw.recognized);
+
+    // No data: no percent -> "Нет данных о батарее".
+    DeviceBatteryState empty;
+    CHECK(!empty.HasPercent() && eq(empty.Label(), L"Нет данных о батарее"));
+
+    // Low percentage alone never means charging; percent-only sources stay unknown.
+    DeviceBatteryState kbd;
+    StatusReading noStatus;
+    ApplyReading(kbd, 14, PercentSource::GattBatteryLevel, noStatus);
+    CHECK(kbd.HasPercent() && kbd.charge == ChargeState::Unknown);
+    CHECK(eq(kbd.Label(), L"Статус зарядки неизвестен"));
+    CHECK(kbd.percentSource == PercentSource::GattBatteryLevel);
+    // Rising percentage (14 -> 15 -> 16) without an explicit source stays unknown.
+    ApplyReading(kbd, 15, PercentSource::GattBatteryLevel, noStatus);
+    CHECK(kbd.charge == ChargeState::Unknown);
+    ApplyReading(kbd, 16, PercentSource::GattBatteryLevel, noStatus);
+    CHECK(kbd.charge == ChargeState::Unknown && eq(kbd.Label(), L"Статус зарядки неизвестен"));
+
+    // Explicit statuses are shown verbatim with the recorded source/raw value.
+    ApplyReading(kbd, 14, PercentSource::GattBatteryLevel, charging);
+    CHECK(kbd.charge == ChargeState::Charging && kbd.rawChargeStatus == 3);
+    CHECK(kbd.statusSource == StatusSource::WindowsBatteryApi);
+    CHECK(eq(kbd.Label(), L"Заряжается"));
+    ApplyReading(kbd, 14, PercentSource::GattBatteryLevel, discharging);
+    CHECK(eq(kbd.Label(), L"Не заряжается"));
+    ApplyReading(kbd, 14, PercentSource::GattBatteryLevel, idle);
+    CHECK(eq(kbd.Label(), L"Не заряжается"));
+
+    // Explicit Full is shown only when a source reports Full.
+    StatusReading full;
+    full.state = ChargeState::Full;
+    full.source = StatusSource::WindowsBatteryApi;
+    full.recognized = true;
+    ApplyReading(kbd, 100, PercentSource::GattBatteryLevel, full);
+    CHECK(kbd.charge == ChargeState::Full && eq(kbd.Label(), L"Заряд полный"));
+
+    // A status API failure is unknown, records the HRESULT, and never reuses an
+    // earlier explicit Charging value.
+    ApplyReading(kbd, 14, PercentSource::GattBatteryLevel, charging);
+    StatusReading apiError;
+    apiError.error = 0xD0000033u;
+    ApplyReading(kbd, 14, PercentSource::GattBatteryLevel, apiError);
+    CHECK(kbd.charge == ChargeState::Unknown);
+    CHECK(kbd.statusSource == StatusSource::None);
+    CHECK(kbd.chargeStatusError == 0xD0000033u);
+    CHECK(eq(kbd.Label(), L"Статус зарядки неизвестен"));
+
+    // Stale status is reset after a failed fresh read; a last-known percent
+    // may remain but is marked as cached and the charging claim disappears.
+    ApplyReading(kbd, 14, PercentSource::GattBatteryLevel, charging);
+    CHECK(eq(kbd.Label(), L"Заряжается"));
+    ApplyReadFailure(kbd, 0x80000000u);
+    CHECK(kbd.charge == ChargeState::Unknown);
+    CHECK(kbd.statusSource == StatusSource::None);
+    CHECK(kbd.rawChargeStatus == -1);
+    CHECK(kbd.chargeStatusError == 0x80000000u);
+    CHECK(kbd.percent == 14 && kbd.percentSource == PercentSource::LastKnownCache);
+    CHECK(eq(kbd.Label(), L"Статус зарядки неизвестен"));
+    DeviceBatteryState neverRead;
+    ApplyReadFailure(neverRead, 0x80000000u);
+    CHECK(!neverRead.HasPercent() && eq(neverRead.Label(), L"Нет данных о батарее"));
+
+    // Disconnect/reconnect starts a fresh unknown status; only cached percent
+    // may be carried over, never the old charging claim.
+    DeviceBatteryState reconnect;
+    ResetOnConnect(reconnect, 14);
+    CHECK(reconnect.percent == 14 && reconnect.percentSource == PercentSource::LastKnownCache);
+    CHECK(reconnect.charge == ChargeState::Unknown);
+    CHECK(eq(reconnect.Label(), L"Статус зарядки неизвестен"));
+    ApplyReading(reconnect, 14, PercentSource::GattBatteryLevel, charging);
+    CHECK(eq(reconnect.Label(), L"Заряжается"));
+    ResetOnConnect(reconnect, 14);
+    CHECK(reconnect.charge == ChargeState::Unknown && reconnect.rawChargeStatus == -1);
+    CHECK(eq(reconnect.Label(), L"Статус зарядки неизвестен"));
+
+    // Two devices keep independent states and never share a charge status.
+    DeviceBatteryState mouse;
+    DeviceBatteryState keyboard;
+    ApplyReading(mouse, 55, PercentSource::GattBatteryLevel, charging);
+    ApplyReading(keyboard, 14, PercentSource::GattBatteryLevel, noStatus);
+    CHECK(eq(mouse.Label(), L"Заряжается"));
+    CHECK(eq(keyboard.Label(), L"Статус зарядки неизвестен"));
+    ApplyReadFailure(mouse, 0xD0000033u);
+    CHECK(eq(mouse.Label(), L"Статус зарядки неизвестен"));
+    CHECK(eq(keyboard.Label(), L"Статус зарядки неизвестен"));
+    ApplyReading(keyboard, 14, PercentSource::GattBatteryLevel, discharging);
+    CHECK(eq(keyboard.Label(), L"Не заряжается"));
+    CHECK(mouse.charge == ChargeState::Unknown);
+}
+
+void TestBluetoothChargeEstimate() {
+    using namespace DeskPulse::BluetoothBattery;
+    auto eq = [](const wchar_t* a, const wchar_t* b) { return std::wcscmp(a, b) == 0; };
+    StatusReading noStatus;  // API reports no charging flag
+    StatusReading charging = FromWindowsBatteryStatus(3);
+
+    DeviceBatteryState kbd;
+    // Baseline, then one rise: not enough until it persists across fresh reads.
+    ApplyReading(kbd, 20, PercentSource::GattBatteryLevel, noStatus, 1000.0, true);
+    CHECK(kbd.charge == ChargeState::Unknown && eq(kbd.Label(), L"Статус зарядки неизвестен"));
+    ApplyReading(kbd, 21, PercentSource::GattBatteryLevel, noStatus, 1200.0, true);
+    CHECK(kbd.charge == ChargeState::Unknown);
+    CHECK(kbd.estimator.hasCandidate && !kbd.estimator.estimated);
+
+    // Second fresh reading at the elevated value after only 30 s is not
+    // enough: confirmation needs >= 45 s and the baseline age >= 60 s.
+    ApplyReading(kbd, 21, PercentSource::GattBatteryLevel, noStatus, 1230.0, true);
+    CHECK(kbd.charge == ChargeState::Unknown);
+
+    // Sustained value across the confirmation interval: labelled estimate,
+    // never the confirmed "Заряжается" state or source.
+    ApplyReading(kbd, 21, PercentSource::GattBatteryLevel, noStatus, 1260.0, true);
+    CHECK(kbd.charge == ChargeState::EstimatedCharging);
+    CHECK(kbd.estimator.estimated);
+    CHECK(eq(kbd.Label(), L"Оценка: зарядка по росту батареи"));
+    CHECK(!eq(kbd.Label(), L"Заряжается"));
+    CHECK(kbd.statusSource == StatusSource::None);
+    CHECK(kbd.lastDeltaPercent == 0);
+    CHECK(kbd.lastIntervalSec == 30.0);
+
+    // A single spike that falls back to the baseline must not estimate.
+    DeviceBatteryState spike;
+    ApplyReading(spike, 20, PercentSource::GattBatteryLevel, noStatus, 1000.0, true);
+    ApplyReading(spike, 21, PercentSource::GattBatteryLevel, noStatus, 1200.0, true);
+    ApplyReading(spike, 20, PercentSource::GattBatteryLevel, noStatus, 1260.0, true);
+    CHECK(spike.charge == ChargeState::Unknown);
+    CHECK(!spike.estimator.estimated && !spike.estimator.hasCandidate);
+
+    // A baseline that is too young is reset instead of judged.
+    DeviceBatteryState young;
+    ApplyReading(young, 30, PercentSource::GattBatteryLevel, noStatus, 1000.0, true);
+    ApplyReading(young, 31, PercentSource::GattBatteryLevel, noStatus, 1020.0, true);
+    CHECK(young.charge == ChargeState::Unknown);
+    CHECK(young.estimator.baselinePercent == 31 && young.estimator.baselineSince == 1020.0);
+    CHECK(!young.estimator.hasCandidate && !young.estimator.estimated);
+
+    // A burst of rising readings resets the confirmation window each time.
+    DeviceBatteryState burst;
+    ApplyReading(burst, 40, PercentSource::GattBatteryLevel, noStatus, 2000.0, true);
+    ApplyReading(burst, 41, PercentSource::GattBatteryLevel, noStatus, 2100.0, true);
+    ApplyReading(burst, 42, PercentSource::GattBatteryLevel, noStatus, 2110.0, true);
+    ApplyReading(burst, 42, PercentSource::GattBatteryLevel, noStatus, 2150.0, true);
+    CHECK(burst.charge == ChargeState::Unknown);  // only 40 s at the new value
+    ApplyReading(burst, 42, PercentSource::GattBatteryLevel, noStatus, 2160.0, true);
+    CHECK(burst.charge == ChargeState::EstimatedCharging);  // 50 s at 42
+
+    // Cached / duplicate-timestamp readings never feed the estimate.
+    DeviceBatteryState cachedOnly;
+    ApplyReading(cachedOnly, 20, PercentSource::GattBatteryLevel, noStatus, 1000.0, true);
+    ApplyReading(cachedOnly, 23, PercentSource::GattBatteryLevelCached, noStatus, 1200.0, true);
+    CHECK(cachedOnly.charge == ChargeState::Unknown);
+    CHECK(!cachedOnly.estimator.estimated && !cachedOnly.estimator.hasCandidate);
+    DeviceBatteryState sameTime;
+    ApplyReading(sameTime, 20, PercentSource::GattBatteryLevel, noStatus, 500.0, true);
+    ApplyReading(sameTime, 26, PercentSource::GattBatteryLevel, noStatus, 500.0, true);
+    CHECK(sameTime.charge == ChargeState::Unknown && !sameTime.estimator.hasCandidate);
+
+    // A decrease resets the estimate and restarts the history.
+    ApplyReading(kbd, 20, PercentSource::GattBatteryLevel, noStatus, 1320.0, true);
+    CHECK(kbd.charge == ChargeState::Unknown);
+    CHECK(!kbd.estimator.estimated && !kbd.estimator.hasCandidate);
+    CHECK(eq(kbd.Label(), L"Статус зарядки неизвестен"));
+
+    // Re-establish, then prolonged flat readings make the estimate stale.
+    ApplyReading(kbd, 30, PercentSource::GattBatteryLevel, noStatus, 2000.0, true);
+    ApplyReading(kbd, 31, PercentSource::GattBatteryLevel, noStatus, 2200.0, true);
+    ApplyReading(kbd, 31, PercentSource::GattBatteryLevel, noStatus, 2260.0, true);
+    CHECK(kbd.charge == ChargeState::EstimatedCharging);
+    const double lastGrowthAt = kbd.estimator.lastGrowthAt;
+    ApplyReading(kbd, 31, PercentSource::GattBatteryLevel, noStatus,
+                 lastGrowthAt + kEstimateHoldSec + 1.0, true);
+    CHECK(kbd.charge == ChargeState::Unknown);
+    CHECK(!kbd.estimator.estimated);
+
+    // Further growth extends the hold window while already estimated.
+    DeviceBatteryState grow;
+    ApplyReading(grow, 50, PercentSource::GattBatteryLevel, noStatus, 1000.0, true);
+    ApplyReading(grow, 51, PercentSource::GattBatteryLevel, noStatus, 1200.0, true);
+    ApplyReading(grow, 51, PercentSource::GattBatteryLevel, noStatus, 1260.0, true);
+    CHECK(grow.charge == ChargeState::EstimatedCharging);
+    const double firstGrowth = grow.estimator.lastGrowthAt;
+    ApplyReading(grow, 52, PercentSource::GattBatteryLevel, noStatus, firstGrowth + 600.0, true);
+    CHECK(grow.charge == ChargeState::EstimatedCharging);
+    CHECK(grow.estimator.lastGrowthAt > firstGrowth);
+
+    // A failed read or cached fallback resets an active estimate immediately.
+    DeviceBatteryState fail;
+    ApplyReading(fail, 40, PercentSource::GattBatteryLevel, noStatus, 1000.0, true);
+    ApplyReading(fail, 41, PercentSource::GattBatteryLevel, noStatus, 1200.0, true);
+    ApplyReading(fail, 41, PercentSource::GattBatteryLevel, noStatus, 1260.0, true);
+    CHECK(fail.charge == ChargeState::EstimatedCharging);
+    ApplyReading(fail, 41, PercentSource::GattBatteryLevelCached, noStatus, 1320.0, true);
+    CHECK(fail.charge == ChargeState::Unknown && !fail.estimator.estimated);
+    ApplyReading(fail, 40, PercentSource::GattBatteryLevel, noStatus, 1400.0, true);
+    ApplyReading(fail, 41, PercentSource::GattBatteryLevel, noStatus, 1600.0, true);
+    ApplyReading(fail, 41, PercentSource::GattBatteryLevel, noStatus, 1660.0, true);
+    CHECK(fail.charge == ChargeState::EstimatedCharging);
+    ApplyReadFailure(fail, 0x80000000u, 1720.0);
+    CHECK(fail.charge == ChargeState::Unknown && !fail.estimator.estimated);
+
+    // Explicit direct status always wins and clears the estimate history.
+    DeviceBatteryState direct;
+    ApplyReading(direct, 50, PercentSource::GattBatteryLevel, noStatus, 1000.0, true);
+    ApplyReading(direct, 51, PercentSource::GattBatteryLevel, noStatus, 1200.0, true);
+    ApplyReading(direct, 51, PercentSource::GattBatteryLevel, noStatus, 1260.0, true);
+    CHECK(direct.charge == ChargeState::EstimatedCharging);
+    ApplyReading(direct, 51, PercentSource::GattBatteryLevel, charging, 1320.0, true);
+    CHECK(direct.charge == ChargeState::Charging && eq(direct.Label(), L"Заряжается"));
+    CHECK(direct.estimator.lastPercent == -1 && !direct.estimator.estimated);
+    ApplyReading(direct, 52, PercentSource::GattBatteryLevel, noStatus, 1380.0, true);
+    CHECK(direct.charge == ChargeState::Unknown);  // history was cleared; no instant estimate
+
+    // Two devices never share estimate history or a status.
+    DeviceBatteryState mouse;
+    DeviceBatteryState keyboard;
+    ApplyReading(mouse, 70, PercentSource::GattBatteryLevel, noStatus, 3000.0, true);
+    ApplyReading(mouse, 71, PercentSource::GattBatteryLevel, noStatus, 3200.0, true);
+    ApplyReading(mouse, 71, PercentSource::GattBatteryLevel, noStatus, 3260.0, true);
+    ApplyReading(keyboard, 70, PercentSource::GattBatteryLevel, noStatus, 3000.0, true);
+    ApplyReading(keyboard, 70, PercentSource::GattBatteryLevel, noStatus, 3200.0, true);
+    CHECK(mouse.charge == ChargeState::EstimatedCharging);
+    CHECK(keyboard.charge == ChargeState::Unknown);
+    ApplyReading(mouse, 71, PercentSource::GattBatteryLevel, noStatus, 3320.0, true);
+    ApplyReadFailure(keyboard, 0x80000000u, 3380.0);
+    CHECK(keyboard.charge == ChargeState::Unknown);
+    CHECK(mouse.charge == ChargeState::EstimatedCharging);
+}
+
 void TestWatchMechanism() {
     using namespace DeskPulse::WatchMechanism;
     auto closeEnough = [](float a, float b) { return std::fabs(a - b) < 0.0005f; };
@@ -840,6 +1324,9 @@ int main() {
     TestScenes();
     TestStatusTexts();
     TestBatteryAlerts();
+    TestBatteryCore();
+    TestBluetoothBatteryStatus();
+    TestBluetoothChargeEstimate();
     TestMonitorLayout();
     TestCalendarWeatherModes();
     TestWatchClockStyles();

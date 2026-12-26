@@ -110,6 +110,8 @@ using namespace std::chrono_literals;
 #include "scene_registry.h"
 #include "srm.h"
 #include "battery_alert.h"
+#include "battery_core.h"
+#include "bluetooth_battery_status.h"
 #include "audio_scene.h"
 #include "monitor_layout.h"
 #include "watch_clock_style.h"
@@ -118,6 +120,8 @@ using namespace std::chrono_literals;
 
 namespace Srm = DeskPulse::Srm;
 namespace BattAlert = DeskPulse::BatteryAlert;
+namespace BatteryCore = DeskPulse::BatteryCore;
+namespace BtBattery = DeskPulse::BluetoothBattery;
 namespace WatchClock = DeskPulse::WatchClock;
 namespace WatchMechanism = DeskPulse::WatchMechanism;
 namespace CalWeather = DeskPulse::CalendarWeather;
@@ -7574,12 +7578,23 @@ namespace VolumeLayout {
     constexpr float kPadX = 24.0f;
     constexpr float kOutSliderLeft = 24.0f;
     constexpr float kOutSliderRight = 262.0f;
-    constexpr float kOutSliderY = 104.0f;
+    constexpr float kOutSliderY = 62.0f;
     constexpr float kSliderHitHalf = 18.0f;
     constexpr float kRowBtnLeft = 278.0f;
     constexpr float kRowBtnRight = 356.0f;
-    constexpr float kOutCycleTop = 26.0f, kOutCycleBottom = 46.0f;
-    constexpr float kMuteTop = 82.0f, kMuteBottom = 126.0f;
+    constexpr float kOutCycleTop = 26.0f, kOutCycleBottom = 44.0f;
+    constexpr float kMuteTop = 44.0f, kMuteBottom = 80.0f;
+
+    // Microphone block: the same compact arrangement in the lower half of the
+    // standard 380x184 expanded scene, separated by a hairline. Two 88px bands
+    // (0..86 output, 86..184 microphone) keep Volume the same size as every
+    // other expanded scene.
+    constexpr float kDividerY = 86.0f;
+    constexpr float kMicTitleTop = 92.0f, kMicTitleBottom = 110.0f;
+    constexpr float kMicDeviceTop = 112.0f, kMicDeviceBottom = 128.0f;
+    constexpr float kMicCycleTop = 110.0f, kMicCycleBottom = 128.0f;
+    constexpr float kMicSliderY = 150.0f;
+    constexpr float kMicMuteTop = 132.0f, kMicMuteBottom = 168.0f;
 }
 
 namespace TimerDashLayout {
@@ -8169,6 +8184,14 @@ struct Settings {
     bool hardwareShowDisk = true;
     bool hardwareShowNetUp = true;
     bool hardwareShowNetDown = true;
+    bool hardwareShowBattery = true;    // "Показывать заряд батареи"; kept even without a battery
+    // System Monitor battery notifications (persisted under Modules.BatteryNotify*).
+    bool batteryNotifyLow = true;
+    bool batteryNotifyCritical = true;
+    int batteryLowPercent = BatteryCore::kLowThresholdDefault;
+    int batteryCriticalPercent = BatteryCore::kCriticalThresholdDefault;
+    bool batteryNotifyChargerConnect = false;
+    bool batteryNotifyChargerDisconnect = false;
     std::wstring hardwareNetUnits = L"kbs";   // kbs = KB/s, mbs = MB/s
     int hardwareRefreshMs = 1000;             // 250..5000 ms
     std::wstring hardwareDiskDrive = L"system";  // "system" or a drive letter like "d"
@@ -8310,12 +8333,21 @@ struct ClipboardSnapshot {
 };
 
 struct BatterySnapshot {
-    bool active = false;
+    bool active = false;              // legacy Modules.Battery OSD
     bool low = false;
     bool charging = false;
     int percent = 100;
     DWORD secondsRemaining = BATTERY_LIFE_UNKNOWN;
     double expiresAt = 0.0;
+    // System Monitor battery notifications (a separate island pill so the legacy
+    // OSD module and the new notification settings never gate each other).
+    bool alertActive = false;
+    bool alertLow = false;
+    bool alertCritical = false;
+    int alertPercent = -1;
+    std::wstring alertTitle;
+    std::wstring alertSubtitle;
+    double alertExpiresAt = 0.0;
 };
 
 struct NotificationSnapshot {
@@ -8394,8 +8426,8 @@ inline D2D1_COLOR_F BtLowColor() {
 struct BluetoothListedDevice {
     std::wstring name;
     BluetoothDeviceCategory category = BluetoothDeviceCategory::Generic;
-    int battery = -1;                // what Windows reports; -1 = unknown
-    int misses = 0;                  // battery reads that found nothing (slows the retries)
+    BtBattery::DeviceBatteryState battery;  // percent + explicit charge status (per device)
+    int misses = 0;                  // fresh battery reads that found nothing (slows retries)
     std::vector<std::wstring> ids;
 };
 
@@ -8439,7 +8471,16 @@ struct SystemSnapshot {
     int gpuPercent = -1;
     float netUpMbps = 0.0f;
     float netDownMbps = 0.0f;
-    bool charging = false;
+    bool charging = false;          // legacy battery OSD state
+    // Battery card (System Monitor). Presence comes from Windows power status:
+    // desktops without a battery keep batteryPresent false and never show 0%.
+    bool batteryPresent = false;
+    int batteryPercent = -1;
+    int batteryStatus = 0;          // BatteryCore::Status as int
+    int batterySecondsRemaining = -1;
+    bool batteryReliableTime = false;
+    bool batteryLowFlag = false;
+    bool batteryCriticalFlag = false;
     bool micActive = false;      // orange dot: microphone in use
     bool cameraActive = false;   // green dot: camera in use
     std::wstring foregroundTitle;
@@ -9196,6 +9237,11 @@ std::atomic<int> g_lyricsEffectiveOffsetBtMs{0};      // Bluetooth output: setti
 // VolumeNotifyClient) so the Bluetooth watcher, which comes earlier in the file, can set it.
 std::atomic<bool> g_volumeEndpointStale{true};
 std::atomic<bool> g_micEndpointStale{true};  // default microphone needs (re)binding
+std::atomic<bool> g_selectedMicEndpointStale{true};  // Volume-scene capture endpoint needs rebinding
+// Short window after a click on the Volume scene's microphone mute button during
+// which the legacy default-mic callback must not replace the scene with the
+// transient "Микрофон Выкл" pill; the microphone row already reflects the state.
+std::atomic<ULONGLONG> g_micMutePillSuppressUntil{0};
 BroadcastFlagT<0> g_layoutDirty;  // broadcast dirty flag (each overlay consumes once)
 // Set whenever the layered surface may no longer match what the renderer thinks is on it
 // (park/unpark, fullscreen toggles, display or DPI changes). The next Render() then repaints
@@ -9300,6 +9346,7 @@ void ClearMediaSeekUnsupported(const std::wstring& key) {
     if (g_seekUnsupportedKey == key) g_seekUnsupportedKey.clear();
 }
 thread_local std::atomic<bool> g_volumeSceneDragging = false; // true while dragging this overlay's volume slider
+thread_local bool g_micSceneDragging = false;                   // true while dragging the microphone slider
 thread_local std::atomic<double> g_lastVolumeSceneApply = 0.0; // throttle for live volume writes while dragging
 // Cross-thread guard for callbacks: target percent while the user is dragging
 // (>= 0) or -1 otherwise. Audio callbacks must not overwrite the local preview
@@ -10332,7 +10379,8 @@ bool HandleTransfersClick(float x, float y) {
 // pushing past the first or last tab is ignored completely (no wrap, no bounce),
 // so a free-spinning wheel or touchpad inertia can never make the edge tabs twitch.
 void StepIdleTab(int direction) {
-    if (g_volumeSceneDragging.load(std::memory_order_relaxed) || g_scrubbing.load(std::memory_order_relaxed)) {
+    if (g_volumeSceneDragging.load(std::memory_order_relaxed) || g_micSceneDragging ||
+        g_scrubbing.load(std::memory_order_relaxed)) {
         return;  // never steal a tab while the user is dragging a control
     }
     const Settings settings = GetSettingsCopy();
@@ -10752,12 +10800,31 @@ float VolumeSliderFractionAt(const MediaContentPoint& pt) {
                  0.0f, 1.0f);
 }
 
-// 0 = output mute (headphones / speaker icon), 1 = cycle output device.
+// Volume scene hit-testing: the scene shares VolumeLayout with the painter
+// (380 x 184 logical, the same expanded size as every other scene).
+float VolumeMicSliderFractionAt(const MediaContentPoint& pt) {
+    if (!pt.valid || pt.height <= MediaLayout::kExpandedMinHeight) return -1.0f;
+    if (pt.y < VolumeLayout::kMicSliderY - VolumeLayout::kSliderHitHalf ||
+        pt.y > VolumeLayout::kMicSliderY + VolumeLayout::kSliderHitHalf) {
+        return -1.0f;
+    }
+    if (pt.x < VolumeLayout::kOutSliderLeft - 10.0f || pt.x > VolumeLayout::kOutSliderRight + 10.0f) {
+        return -1.0f;
+    }
+    return Clamp((pt.x - VolumeLayout::kOutSliderLeft) /
+                     (VolumeLayout::kOutSliderRight - VolumeLayout::kOutSliderLeft),
+                 0.0f, 1.0f);
+}
+
+// 0 = output mute (headphones / speaker icon), 1 = cycle output device,
+// 2 = microphone mute, 3 = cycle the controlled capture device.
 int VolumeButtonAt(const MediaContentPoint& pt) {
     if (!pt.valid || pt.height <= MediaLayout::kExpandedMinHeight) return -1;
     if (pt.x < VolumeLayout::kRowBtnLeft || pt.x > VolumeLayout::kRowBtnRight) return -1;
     if (pt.y >= VolumeLayout::kOutCycleTop && pt.y <= VolumeLayout::kOutCycleBottom) return 1;
     if (pt.y >= VolumeLayout::kMuteTop && pt.y <= VolumeLayout::kMuteBottom) return 0;
+    if (pt.y >= VolumeLayout::kMicCycleTop && pt.y <= VolumeLayout::kMicCycleBottom) return 3;
+    if (pt.y >= VolumeLayout::kMicMuteTop && pt.y <= VolumeLayout::kMicMuteBottom) return 2;
     return -1;
 }
 
@@ -12424,12 +12491,26 @@ void LoadSettings() {
             if (v.empty()) return fallback;
             return !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
         };
+        auto cfgInt = [](const wchar_t* key, int fallback) {
+            const std::wstring v = WhCompat::GetString(key);
+            return v.empty() ? fallback : _wtoi(v.c_str());
+        };
         next.hardwareShowCpu = cfgBool(L"Modules.HardwareShowCpu", true);
         next.hardwareShowRam = cfgBool(L"Modules.HardwareShowRam", true);
         next.hardwareShowGpu = cfgBool(L"Modules.HardwareShowGpu", true);
         next.hardwareShowDisk = cfgBool(L"Modules.HardwareShowDisk", true);
         next.hardwareShowNetUp = cfgBool(L"Modules.HardwareShowNetUp", true);
         next.hardwareShowNetDown = cfgBool(L"Modules.HardwareShowNetDown", true);
+        next.hardwareShowBattery = cfgBool(L"Modules.HardwareShowBattery", true);
+        next.batteryNotifyLow = cfgBool(L"Modules.BatteryNotifyLow", true);
+        next.batteryNotifyCritical = cfgBool(L"Modules.BatteryNotifyCritical", true);
+        next.batteryNotifyChargerConnect = cfgBool(L"Modules.BatteryNotifyChargerConnect", false);
+        next.batteryNotifyChargerDisconnect = cfgBool(L"Modules.BatteryNotifyChargerDisconnect", false);
+        next.batteryLowPercent =
+            BatteryCore::ClampLowThreshold(cfgInt(L"Modules.BatteryLowPercent", BatteryCore::kLowThresholdDefault));
+        next.batteryCriticalPercent = BatteryCore::ClampCriticalThreshold(
+            next.batteryLowPercent,
+            cfgInt(L"Modules.BatteryCriticalPercent", BatteryCore::kCriticalThresholdDefault));
         const std::wstring units = GetStringSettingCopy(L"Modules.HardwareNetUnits");
         next.hardwareNetUnits = EqualsNoCase(units, L"mbs") ? L"mbs" : L"kbs";
         // Legacy single hardware refresh knob: migrated as a lower bound on the
@@ -16696,8 +16777,8 @@ void PublishBluetoothAlertState() {
 }
 
 // Feeds one real battery reading (0..100) for a device into its state machine.
-// `hint` is the optional system charging flag; Unknown enables the sustained
-// upward-trend confirmation in the state machine.
+// `hint` is the optional explicit charging status; Unknown never confirms
+// charging and clears any stale explicit charging confirmation.
 void BtCheckLowBattery(const std::wstring& device, BluetoothDeviceCategory category, int level,
                        BattAlert::ChargingHint hint = BattAlert::ChargingHint::Unknown) {
     if (level < 0 || level > 100) return;
@@ -16843,20 +16924,25 @@ BluetoothDeviceCategory ClassifyBluetoothDevice(
 // characteristic (0x2A19). Only works for devices that expose battery this
 // way — mostly BLE and BLE-dual-mode devices. Classic-only devices will
 // fail the GetGattServicesForUuidAsync call and we just report -1 (unknown).
-int TryReadBluetoothBatteryPercentBLE(winrt::hstring const& deviceId) {
+// The value is read Uncached first so a connected device cannot leave a stale
+// cache behind; Cached is only a fallback when the fresh read fails, and the
+// caller records that fact in the percent source.
+int TryReadBluetoothBatteryPercentBLE(winrt::hstring const& deviceId, bool* usedCachedFallback = nullptr,
+                                      uint32_t* errorOut = nullptr) {
     using namespace winrt::Windows::Devices::Bluetooth;
     using namespace winrt::Windows::Devices::Bluetooth::GenericAttributeProfile;
+    if (usedCachedFallback) *usedCachedFallback = false;
+    if (errorOut) *errorOut = 0;
 
     try {
         auto bleDevice = BluetoothLEDevice::FromIdAsync(deviceId).get();
-        if (!bleDevice) {
-            return -1;
-        }
+        if (!bleDevice) return -1;
 
         auto servicesResult = bleDevice.GetGattServicesForUuidAsync(
             GattServiceUuids::Battery(), BluetoothCacheMode::Cached).get();
         if (servicesResult.Status() != GattCommunicationStatus::Success ||
             servicesResult.Services().Size() == 0) {
+            if (errorOut) *errorOut = 0x80000000u | static_cast<uint32_t>(servicesResult.Status());
             return -1;
         }
 
@@ -16865,24 +16951,33 @@ int TryReadBluetoothBatteryPercentBLE(winrt::hstring const& deviceId) {
             GattCharacteristicUuids::BatteryLevel(), BluetoothCacheMode::Cached).get();
         if (charsResult.Status() != GattCommunicationStatus::Success ||
             charsResult.Characteristics().Size() == 0) {
+            if (errorOut) *errorOut = 0x80000000u | static_cast<uint32_t>(charsResult.Status());
             return -1;
         }
 
         auto characteristic = charsResult.Characteristics().GetAt(0);
-        auto readResult = characteristic.ReadValueAsync(BluetoothCacheMode::Cached).get();
+        auto readResult = characteristic.ReadValueAsync(BluetoothCacheMode::Uncached).get();
         if (readResult.Status() != GattCommunicationStatus::Success) {
-            return -1;
+            const uint32_t freshError = 0x80000000u | static_cast<uint32_t>(readResult.Status());
+            readResult = characteristic.ReadValueAsync(BluetoothCacheMode::Cached).get();
+            if (readResult.Status() != GattCommunicationStatus::Success) {
+                if (errorOut) *errorOut = freshError;
+                return -1;
+            }
+            if (usedCachedFallback) *usedCachedFallback = true;
         }
 
         auto buffer = readResult.Value();
-        if (buffer.Length() < 1) {
-            return -1;
-        }
+        if (buffer.Length() < 1) return -1;
 
         auto reader = winrt::Windows::Storage::Streams::DataReader::FromBuffer(buffer);
         uint8_t raw = reader.ReadByte();
         return ClampInt(static_cast<int>(raw), 0, 100);
+    } catch (const winrt::hresult_error& e) {
+        if (errorOut) *errorOut = static_cast<uint32_t>(e.code().value);
+        return -1;
     } catch (...) {
+        if (errorOut) *errorOut = 0x80004005u;
         return -1;
     }
 }
@@ -16969,8 +17064,14 @@ int TryReadClassicBluetoothBatteryPercent(uint64_t address, bool log = true) {
     return result;
 }
 
-int TryReadBluetoothBatteryPercent(winrt::hstring const& deviceId, bool log = true) {
+int TryReadBluetoothBatteryPercent(winrt::hstring const& deviceId, bool log = true,
+                                   BtBattery::PercentSource* sourceOut = nullptr,
+                                   uint32_t* errorOut = nullptr) {
     int result = -1;
+    BtBattery::PercentSource source = BtBattery::PercentSource::None;
+    uint32_t error = 0;
+    if (sourceOut) *sourceOut = BtBattery::PercentSource::None;
+    if (errorOut) *errorOut = 0;
 
     // Try the classic per-devnode battery property first — this is what
     // Settings > Bluetooth & devices reads, and it's what covers most
@@ -16981,6 +17082,7 @@ int TryReadBluetoothBatteryPercent(winrt::hstring const& deviceId, bool log = tr
         auto classicDevice = BluetoothDevice::FromIdAsync(deviceId).get();
         if (classicDevice) {
             result = TryReadClassicBluetoothBatteryPercent(classicDevice.BluetoothAddress(), log);
+            if (result >= 0) source = BtBattery::PercentSource::ClassicPnpBattery;
         }
     } catch (...) {
         // Not resolvable as a classic BluetoothDevice (BLE-only peripheral) — fall through.
@@ -16988,7 +17090,12 @@ int TryReadBluetoothBatteryPercent(winrt::hstring const& deviceId, bool log = tr
 
     if (result < 0) {
         // Fall back to BLE GATT Battery Service for BLE / dual-mode devices.
-        result = TryReadBluetoothBatteryPercentBLE(deviceId);
+        bool usedCached = false;
+        result = TryReadBluetoothBatteryPercentBLE(deviceId, &usedCached, &error);
+        if (result >= 0) {
+            source = usedCached ? BtBattery::PercentSource::GattBatteryLevelCached
+                                : BtBattery::PercentSource::GattBatteryLevel;
+        }
     }
 
     if (result >= 0) {
@@ -16996,34 +17103,61 @@ int TryReadBluetoothBatteryPercent(winrt::hstring const& deviceId, bool log = tr
         // no longer be queried) can still show the last known level.
         std::lock_guard lock(g_bluetoothBatteryCacheMutex);
         g_bluetoothBatteryCache[std::wstring(deviceId.c_str())] = result;
+    } else if (errorOut) {
+        *errorOut = error;
     }
-
+    if (sourceOut) *sourceOut = source;
     return result;
 }
 
-// Best-effort system charging flag for a connected wireless device. Windows
-// exposes a BatteryReport only for devices that register through its battery
-// stack (Battery.FromIdAsync); most Bluetooth peripherals (classic PKEY
-// battery, BLE GATT Battery Level) do not expose any documented charging bit.
-// When there is no report/status the caller passes Unknown and the battery
-// alert state machine confirms charging from two consecutive rising readings
-// instead (see battery_alert.h).
-BattAlert::ChargingHint TryReadBluetoothChargingHint(const std::wstring& deviceId) {
-    if (deviceId.empty()) return BattAlert::ChargingHint::Unknown;
+// Reads an explicit charging status from the Windows battery stack. Most
+// Bluetooth peripherals (classic PKEY battery, BLE GATT Battery Level) do not
+// expose any BatteryReport; Battery::FromIdAsync fails (for the test keyboard:
+// HRESULT 0xD0000033) and the caller gets Unknown. A rising percentage is
+// never converted into a charging claim.
+BtBattery::StatusReading ReadBluetoothChargingStatus(const std::wstring& deviceId) {
+    BtBattery::StatusReading out;
+    if (deviceId.empty()) {
+        out.error = 0x80070057u;  // E_INVALIDARG
+        return out;
+    }
     try {
         using winrt::Windows::Devices::Power::Battery;
         using winrt::Windows::System::Power::BatteryStatus;
         auto battery = Battery::FromIdAsync(winrt::hstring(deviceId)).get();
-        if (!battery) return BattAlert::ChargingHint::Unknown;
+        if (!battery) {
+            out.error = 0x80070490u;  // HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+            return out;
+        }
         auto report = battery.GetReport();
-        if (!report) return BattAlert::ChargingHint::Unknown;
+        if (!report) {
+            out.error = 0x80004005u;  // E_FAIL
+            return out;
+        }
         const BatteryStatus status = report.Status();
-        if (status == BatteryStatus::Charging) return BattAlert::ChargingHint::Charging;
-        if (status == BatteryStatus::Discharging) return BattAlert::ChargingHint::NotCharging;
-        return BattAlert::ChargingHint::Unknown;
+        out = BtBattery::FromWindowsBatteryStatus(static_cast<int>(status));
+        return out;
+    } catch (const winrt::hresult_error& e) {
+        out.error = static_cast<uint32_t>(e.code().value);
+        return out;
     } catch (...) {
-        return BattAlert::ChargingHint::Unknown;
+        out.error = 0x80004005u;
+        return out;
     }
+}
+
+BattAlert::ChargingHint ChargingHintForStatus(const BtBattery::StatusReading& status) {
+    if (!status.recognized) return BattAlert::ChargingHint::Unknown;
+    if (status.state == BtBattery::ChargeState::Charging) return BattAlert::ChargingHint::Charging;
+    if (status.state == BtBattery::ChargeState::NotCharging ||
+        status.state == BtBattery::ChargeState::Full) {
+        return BattAlert::ChargingHint::NotCharging;
+    }
+    return BattAlert::ChargingHint::Unknown;
+}
+
+BattAlert::ChargingHint TryReadBluetoothChargingHint(const std::wstring& deviceId) {
+    return ChargingHintForStatus(ReadBluetoothChargingStatus(deviceId));
 }
 
 // Returns the last battery percent we successfully read for this device
@@ -17032,6 +17166,91 @@ int GetLastKnownBluetoothBatteryPercent(const std::wstring& deviceId) {
     std::lock_guard lock(g_bluetoothBatteryCacheMutex);
     auto it = g_bluetoothBatteryCache.find(deviceId);
     return it != g_bluetoothBatteryCache.end() ? it->second : -1;
+}
+
+const wchar_t* BtCategoryLogName(BluetoothDeviceCategory category) {
+    switch (category) {
+        case BluetoothDeviceCategory::Headphones: return L"Headphones";
+        case BluetoothDeviceCategory::Speaker: return L"Speaker";
+        case BluetoothDeviceCategory::Mouse: return L"Mouse";
+        case BluetoothDeviceCategory::Keyboard: return L"Keyboard";
+        case BluetoothDeviceCategory::Phone: return L"Phone";
+        default: return L"Generic";
+    }
+}
+
+const wchar_t* BtPercentSourceLogName(BtBattery::PercentSource source) {
+    switch (source) {
+        case BtBattery::PercentSource::LastKnownCache: return L"last-known-cache";
+        case BtBattery::PercentSource::ClassicPnpBattery: return L"classic-PKEY_Bluetooth_Battery";
+        case BtBattery::PercentSource::GattBatteryLevel: return L"BLE-GATT-0x180F/0x2A19-fresh";
+        case BtBattery::PercentSource::GattBatteryLevelCached: return L"BLE-GATT-0x180F/0x2A19-cached-fallback";
+        default: return L"none";
+    }
+}
+
+const wchar_t* BtStatusSourceLogName(BtBattery::StatusSource source) {
+    switch (source) {
+        case BtBattery::StatusSource::WindowsBatteryApi:
+            return L"Windows.Devices.Power.Battery.GetReport().Status";
+        default: return L"none";
+    }
+}
+
+const wchar_t* BtChargeStateLogName(BtBattery::ChargeState state) {
+    switch (state) {
+        case BtBattery::ChargeState::Charging: return L"charging";
+        case BtBattery::ChargeState::NotCharging: return L"not-charging";
+        case BtBattery::ChargeState::Full: return L"full";
+        case BtBattery::ChargeState::EstimatedCharging: return L"estimated-charging";
+        default: return L"unknown";
+    }
+}
+
+// A short stable hash of the device id: enough to correlate log lines of the
+// same physical device without writing its Bluetooth address/path.
+std::wstring BtDeviceLogKey(const std::wstring& id) {
+    if (id.empty()) return L"none";
+    uint64_t h = 1469598103934665603ULL;
+    for (wchar_t ch : id) {
+        h ^= static_cast<uint16_t>(ch);
+        h *= 1099511628211ULL;
+    }
+    wchar_t buf[24] = {};
+    swprintf_s(buf, L"%08llX", static_cast<unsigned long long>(h & 0xFFFFFFFFull));
+    return buf;
+}
+
+// Diagnostic log for Bluetooth battery reads (only written when DESKPULSE_LOG
+// is configured). One line per device per poll/state change; contains only
+// device name/category, percent, raw API status/error and the displayed state.
+// Never logs key presses, typed text or other user input.
+void LogBluetoothBatteryReading(const wchar_t* reason, const std::wstring& name,
+                                const std::wstring& deviceKey, BluetoothDeviceCategory category,
+                                const BtBattery::DeviceBatteryState& state,
+                                const BtBattery::StatusReading& statusRead,
+                                int freshPercent, uint32_t readError) {
+    SYSTEMTIME lt{};
+    GetLocalTime(&lt);
+    const uint32_t error = statusRead.error ? statusRead.error : readError;
+    const bool reliable = state.statusSource != BtBattery::StatusSource::None &&
+                          state.charge != BtBattery::ChargeState::Unknown;
+    const bool estimated = state.charge == BtBattery::ChargeState::EstimatedCharging;
+    const wchar_t* rawName = L"unavailable";
+    if (statusRead.rawStatus == 3) rawName = L"Charging";
+    else if (statusRead.rawStatus == 2) rawName = L"Idle";
+    else if (statusRead.rawStatus == 1) rawName = L"Discharging";
+    else if (statusRead.rawStatus == 0) rawName = L"NotPresent";
+    Wh_Log(L"Bluetooth battery: time=%04u-%02u-%02u %02u:%02u:%02u deviceKey=%ls device=\"%ls\" "
+           L"category=%ls freshPercent=%d shownPercent=%d deltaPercent=%d intervalSec=%.0f "
+           L"percentSource=%ls rawStatus=%ls(%d) statusSource=%ls reliable=%d estimated=%d "
+           L"finalStatus=%ls shown=\"%ls\" reason=%ls error=0x%08lX",
+           lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute, lt.wSecond, deviceKey.c_str(),
+           name.c_str(), BtCategoryLogName(category), freshPercent, state.percent,
+           state.lastDeltaPercent, state.lastIntervalSec,
+           BtPercentSourceLogName(state.percentSource), rawName, statusRead.rawStatus,
+           BtStatusSourceLogName(state.statusSource), reliable ? 1 : 0, estimated ? 1 : 0,
+           BtChargeStateLogName(state.charge), state.Label(), reason, error);
 }
 
 void BtListAdd(const std::wstring& id, const std::wstring& name, BluetoothDeviceCategory category) {
@@ -17044,7 +17263,9 @@ void BtListAdd(const std::wstring& id, const std::wstring& name, BluetoothDevice
             BluetoothListedDevice d;
             d.name = name;
             d.category = category;
-            d.battery = GetLastKnownBluetoothBatteryPercent(id);
+            // Never carry a charging status across a reconnect: only the
+            // in-memory percentage cache is reused until a fresh read arrives.
+            BtBattery::ResetOnConnect(d.battery, GetLastKnownBluetoothBatteryPercent(id));
             g_btList.push_back(std::move(d));
             it = g_btList.end() - 1;
         }
@@ -17098,41 +17319,95 @@ bool PollBluetoothBatteries() {
         const std::wstring& name = item.name;
         int battery = -1;
         std::wstring batteryId;
+        BtBattery::PercentSource percentSource = BtBattery::PercentSource::None;
+        uint32_t readError = 0;
         for (const std::wstring& id : item.ids) {
-            battery = TryReadBluetoothBatteryPercent(winrt::hstring(id), false);
+            BtBattery::PercentSource source = BtBattery::PercentSource::None;
+            uint32_t error = 0;
+            battery = TryReadBluetoothBatteryPercent(winrt::hstring(id), false, &source, &error);
+            readError = error;
             if (battery >= 0) {
                 batteryId = id;
+                percentSource = source;
                 break;
             }
         }
+
+        // Explicit charging status only; for peripherals without a Windows
+        // BatteryReport this returns Unknown with the HRESULT preserved for
+        // the diagnostic log. No percentage trend is ever promoted to Charging.
+        BtBattery::StatusReading statusRead;
+        BattAlert::ChargingHint hint = BattAlert::ChargingHint::Unknown;
+        if (battery >= 0) {
+            statusRead = ReadBluetoothChargingStatus(batteryId);
+            hint = ChargingHintForStatus(statusRead);
+        } else {
+            statusRead.error = readError;
+        }
+
         bool stillListed = false;
+        bool statusChanged = false;
+        bool percentChanged = false;
+        BtBattery::DeviceBatteryState loggedState;
+        BtBattery::ChargeState oldChargeForReason = BtBattery::ChargeState::Unknown;
+        const double sampleTime = NowSeconds();
+        const bool freshSource = BtBattery::IsFreshPercentSource(percentSource);
         {
             std::lock_guard lock(g_btListMutex);
             for (BluetoothListedDevice& d : g_btList) {
                 if (d.name != name) continue;
                 stillListed = true;
+                const int oldPercent = d.battery.percent;
+                const auto oldPercentSource = d.battery.percentSource;
+                const auto oldCharge = d.battery.charge;
+                oldChargeForReason = oldCharge;
                 if (battery >= 0) {
-                    d.battery = battery;
+                    BtBattery::ApplyReading(d.battery, battery, percentSource, statusRead, sampleTime,
+                                            freshSource);
                     d.misses = 0;
                 } else {
-                    ++d.misses;  // keeps the last known value
+                    // Stale charging status and estimate must never survive a
+                    // failed fresh read; a last known percentage may remain.
+                    BtBattery::ApplyReadFailure(d.battery, readError, sampleTime);
+                    ++d.misses;
                 }
+                percentChanged = d.battery.percent != oldPercent ||
+                                 d.battery.percentSource != oldPercentSource;
+                statusChanged = d.battery.charge != oldCharge;
+                loggedState = d.battery;
             }
         }
+        if (!stillListed) continue;
+
         // A device can disconnect while its battery is being read: do not
         // resurrect an alert for it after BtListRemove already erased its state.
-        if (battery >= 0 && stillListed) {
-            // A missing/invalid charging flag (Unknown) falls back to the
-            // sustained rising trend inside the alert state machine. A failed
-            // battery read (-1) is not fed in, so it neither raises nor clears alerts.
-            const BattAlert::ChargingHint hint = TryReadBluetoothChargingHint(batteryId);
+        if (battery >= 0) {
             BtCheckLowBattery(name, item.category, battery, hint);
         }
+        const wchar_t* reason = L"poll";
+        if (battery < 0) {
+            reason = L"battery-unavailable";
+        } else if (statusChanged) {
+            if (loggedState.charge == BtBattery::ChargeState::EstimatedCharging) {
+                reason = L"estimated-from-growth";
+            } else if (oldChargeForReason == BtBattery::ChargeState::EstimatedCharging) {
+                reason = L"estimated-reset";
+            } else {
+                reason = L"status-changed";
+            }
+        } else if (percentChanged) {
+            reason = L"percent-changed";
+        }
+        const std::wstring deviceKeySource = !batteryId.empty()
+                                                 ? batteryId
+                                                 : (item.ids.empty() ? name : item.ids.front());
+        LogBluetoothBatteryReading(reason, name, BtDeviceLogKey(deviceKeySource), item.category,
+                                   loggedState, statusRead, battery, readError);
     }
     PublishBluetoothList();
     std::lock_guard lock(g_btListMutex);
     return std::any_of(g_btList.begin(), g_btList.end(),
-                       [](const BluetoothListedDevice& d) { return d.battery < 0 && d.misses < 3; });
+                       [](const BluetoothListedDevice& d) { return d.battery.percent < 0 && d.misses < 3; });
 }
 
 // Small per-device cache so a Removed event (which only carries an Id, not
@@ -20574,16 +20849,137 @@ DWORD WINAPI AudioThreadProc(void*) {
 
     return 0;
 }
+// ── System Monitor battery card / notification state ─────────────────────────
+// Windows power status is cheap to read, so the existing 15 s battery poll
+// feeds both the card (even while System Monitor is not on screen) and the
+// notifier. PBT_APMPOWERSTATUSCHANGE in the overlay WndProc calls this
+// immediately for plug/unplug changes. Only the primary overlay advances the
+// notification state machine, so multi-monitor setups never double-notify.
+enum class BatteryAlertKind { Low, Critical, ChargerConnected, ChargerDisconnected };
+std::mutex g_batteryAlertMutex;
+BatteryCore::Notifier g_batteryNotifier;
+std::deque<BatteryAlertKind> g_batteryPendingAlerts;
+
+BatteryCore::NotifySettings BatteryNotifySettingsFor(const Settings& s) {
+    BatteryCore::NotifySettings n;
+    n.lowEnabled = s.batteryNotifyLow;
+    n.lowThreshold = s.batteryLowPercent;
+    n.criticalEnabled = s.batteryNotifyCritical;
+    n.criticalThreshold = s.batteryCriticalPercent;
+    n.notifyChargerConnected = s.batteryNotifyChargerConnect;
+    n.notifyChargerDisconnected = s.batteryNotifyChargerDisconnect;
+    return BatteryCore::NormalizeSettings(n);
+}
+
+bool BatteryAlertStillRelevant(BatteryAlertKind kind, const BatteryCore::Reading& r,
+                               const BatteryCore::NotifySettings& n) {
+    switch (kind) {
+        case BatteryAlertKind::Low:
+            return BatteryCore::EventStillRelevant(true, false, false, false, r, n);
+        case BatteryAlertKind::Critical:
+            return BatteryCore::EventStillRelevant(false, true, false, false, r, n);
+        case BatteryAlertKind::ChargerConnected:
+            return BatteryCore::EventStillRelevant(false, false, true, false, r, n);
+        case BatteryAlertKind::ChargerDisconnected:
+            return BatteryCore::EventStillRelevant(false, false, false, true, r, n);
+    }
+    return false;
+}
+
+void BuildBatteryAlertMessage(BatteryAlertKind kind, const BatteryCore::Reading& r,
+                              std::wstring* title, std::wstring* subtitle, bool* low,
+                              bool* critical) {
+    const std::wstring pct = r.percent >= 0 ? std::to_wstring(r.percent) + L"%" : std::wstring(L"--");
+    if (low) *low = kind == BatteryAlertKind::Low;
+    if (critical) *critical = kind == BatteryAlertKind::Critical;
+    switch (kind) {
+        case BatteryAlertKind::Low:
+            *title = L"Низкий заряд батареи";
+            *subtitle = pct + L" · подключите зарядное устройство";
+            break;
+        case BatteryAlertKind::Critical:
+            *title = L"Критический заряд батареи";
+            *subtitle = pct + L" · срочно подключите зарядное устройство";
+            break;
+        case BatteryAlertKind::ChargerConnected:
+            *title = L"Зарядное устройство подключено";
+            *subtitle = pct + (r.status == BatteryCore::Status::Charging ? L" · идёт зарядка"
+                                                                         : L" · питание от сети");
+            break;
+        case BatteryAlertKind::ChargerDisconnected:
+            *title = L"Зарядное устройство отключено";
+            *subtitle = pct + L" · работа от аккумулятора";
+            break;
+    }
+}
+
 void UpdateBatterySnapshot() {
     SYSTEM_POWER_STATUS status = {};
     if (!GetSystemPowerStatus(&status)) {
         return;
     }
 
+    const int lifeSeconds = status.BatteryLifeTime == BATTERY_LIFE_UNKNOWN
+                                ? -1
+                                : static_cast<int>(std::min<DWORD>(status.BatteryLifeTime, 0x7fffffffu));
+    const BatteryCore::Reading reading = BatteryCore::ParsePowerStatus(
+        status.ACLineStatus, status.BatteryFlag, status.BatteryLifePercent, lifeSeconds);
+    const auto settingsPtr = CurrentSettings();
+
     bool newCharging = (status.ACLineStatus == 1);
     int newPercent = status.BatteryLifePercent == 255 ? 100 : status.BatteryLifePercent;
-
     bool triggerAlert = false;
+
+    // Resolve a pending notification for this poll (primary overlay only).
+    bool showNotify = false;
+    std::wstring notifyTitle, notifySubtitle;
+    bool notifyLow = false, notifyCritical = false;
+    const bool primary = IsPrimaryOverlayThread();
+    if (primary && settingsPtr) {
+        const BatteryCore::NotifySettings ns = BatteryNotifySettingsFor(*settingsPtr);
+        BatteryAlertKind chosen = BatteryAlertKind::Low;
+        bool hasChosen = false;
+        {
+            std::lock_guard<std::mutex> lock(g_batteryAlertMutex);
+            const BatteryCore::Events ev = g_batteryNotifier.Update(reading, ns);
+            auto pushPending = [&](BatteryAlertKind k) {
+                if (g_batteryPendingAlerts.size() < 16) g_batteryPendingAlerts.push_back(k);
+            };
+            if (ev.critical) pushPending(BatteryAlertKind::Critical);
+            else if (ev.low) pushPending(BatteryAlertKind::Low);
+            if (ev.chargerDisconnected) pushPending(BatteryAlertKind::ChargerDisconnected);
+            if (ev.chargerConnected) pushPending(BatteryAlertKind::ChargerConnected);
+
+            const bool dndActive = g_isDnDActive.load(std::memory_order_relaxed);
+            if (!dndActive) {
+                while (!g_batteryPendingAlerts.empty()) {
+                    const BatteryAlertKind k = g_batteryPendingAlerts.front();
+                    g_batteryPendingAlerts.pop_front();
+                    if (BatteryAlertStillRelevant(k, reading, ns)) {
+                        chosen = k;
+                        hasChosen = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (hasChosen) {
+            const double now = NowSeconds();
+            bool canShow = false;
+            {
+                std::lock_guard<std::mutex> lock(g_stateMutex);
+                canShow = !g_state.battery.alertActive || now >= g_state.battery.alertExpiresAt;
+            }
+            if (canShow) {
+                BuildBatteryAlertMessage(chosen, reading, &notifyTitle, &notifySubtitle, &notifyLow,
+                                         &notifyCritical);
+                showNotify = true;
+            } else {
+                std::lock_guard<std::mutex> lock(g_batteryAlertMutex);
+                g_batteryPendingAlerts.push_front(chosen);
+            }
+        }
+    }
 
     {
         std::lock_guard lock(g_stateMutex);
@@ -20598,10 +20994,9 @@ void UpdateBatterySnapshot() {
             triggerAlert = true;
         }
 
-        // Alert when the level *crosses* 20% or 10% on the way down. Requiring
-        // the sampled value to land exactly on 20 or 10 missed the alert
-        // whenever a 15 s poll straddled the threshold (21 -> 19 is common on
-        // packs that report in 2% steps, and after resume from sleep).
+        // Legacy Modules.Battery alert: fires when the level crosses 20% or 10%
+        // on the way down. Kept separate from the System Monitor notification
+        // settings below (that module is off by default in standalone builds).
         const int prevPercent = g_state.battery.percent;
         if (!newCharging && newPercent < prevPercent &&
             ((prevPercent > 20 && newPercent <= 20) || (prevPercent > 10 && newPercent <= 10))) {
@@ -20617,9 +21012,38 @@ void UpdateBatterySnapshot() {
             g_state.battery.active = true;
             g_state.battery.expiresAt = NowSeconds() + 4.0;
         }
+
+        // Battery card fields. Absence is a normal desktop state: no 0% card.
+        g_state.system.batteryPresent = reading.present;
+        g_state.system.batteryPercent = reading.percent;
+        g_state.system.batteryStatus = static_cast<int>(reading.status);
+        g_state.system.batterySecondsRemaining = reading.secondsRemaining;
+        g_state.system.batteryReliableTime = reading.HasReliableTime();
+        const int lowThreshold = settingsPtr ? settingsPtr->batteryLowPercent : BatteryCore::kLowThresholdDefault;
+        const int criticalThreshold = settingsPtr ? settingsPtr->batteryCriticalPercent
+                                                  : BatteryCore::kCriticalThresholdDefault;
+        g_state.system.batteryLowFlag =
+            reading.present && ((status.BatteryFlag & 2) != 0 ||
+                                (reading.status == BatteryCore::Status::OnBattery && reading.percent >= 0 &&
+                                 reading.percent <= lowThreshold));
+        g_state.system.batteryCriticalFlag =
+            reading.present && ((status.BatteryFlag & 4) != 0 ||
+                                (reading.status == BatteryCore::Status::OnBattery && reading.percent >= 0 &&
+                                 reading.percent <= criticalThreshold));
+
+        if (showNotify) {
+            g_state.battery.alertActive = true;
+            g_state.battery.alertLow = notifyLow;
+            g_state.battery.alertCritical = notifyCritical;
+            g_state.battery.alertPercent = reading.percent;
+            g_state.battery.alertTitle = notifyTitle;
+            g_state.battery.alertSubtitle = notifySubtitle;
+            g_state.battery.alertExpiresAt = NowSeconds() + 4.5;
+        }
     }
 
-    if (triggerAlert) {
+    g_layoutDirty = true;
+    if (triggerAlert || showNotify) {
         TriggerNudge();
     }
 }
@@ -20774,6 +21198,11 @@ void ApplyVolumeReading(float level, bool muted, bool canSurface) {
 // dropped throttle tick can neither leave a stale value nor skip the final spot.
 thread_local int t_volumeDragPercent = -1;
 thread_local int t_volumeDragAppliedPercent = -1;
+// The microphone slider uses the same preview + coalesced-write scheme so
+// dragging it cannot flood the capture endpoint with COM calls either.
+thread_local int t_micDragPercent = -1;
+thread_local int t_micDragAppliedPercent = -1;
+thread_local double t_lastMicSceneApply = 0.0;
 
 int VolumePercentFromFraction(float fraction) {
     return ClampInt(static_cast<int>(Clamp(fraction, 0.0f, 1.0f) * 100.0f + 0.5f), 0, 100);
@@ -20810,6 +21239,40 @@ void FinishVolumeSliderDrag(bool commit) {
     }
     t_volumeDragPercent = -1;
     t_volumeDragAppliedPercent = -1;
+}
+
+void ApplyMicSliderPercent(int pct, bool forceHardware) {
+    pct = ClampInt(pct, 0, 100);
+    t_micDragPercent = pct;
+    AudioScene::PreviewMicPercent(pct);
+    const double now = NowSeconds();
+    if (!forceHardware) {
+        if (pct == t_micDragAppliedPercent) return;
+        if (t_lastMicSceneApply > 0.0 && now - t_lastMicSceneApply < 0.03) return;
+    }
+    t_lastMicSceneApply = now;
+    t_micDragAppliedPercent = pct;
+    if (!AudioScene::SetSelectedMicPercent(pct)) {
+        g_micEndpointStale = true;
+        g_selectedMicEndpointStale = true;
+    }
+}
+
+void FinishMicSliderDrag(bool commit) {
+    if (!g_micSceneDragging) return;
+    g_micSceneDragging = false;
+    const int target = t_micDragPercent;
+    if (commit && target >= 0) {
+        if (target != t_micDragAppliedPercent) {
+            t_micDragAppliedPercent = target;
+            t_lastMicSceneApply = NowSeconds();
+            AudioScene::SetSelectedMicPercent(target);
+        } else {
+            AudioScene::PreviewMicPercent(target);
+        }
+    }
+    t_micDragPercent = -1;
+    t_micDragAppliedPercent = -1;
 }
 
 // g_volumeEndpointStale is declared with the other globals near the top of the file.
@@ -20862,6 +21325,7 @@ public:
             PostToOverlays(WM_NULL);
         } else if (captureRole) {
             g_micEndpointStale = true;
+            g_selectedMicEndpointStale = true;
             Wh_Log(L"AudioScene: OnDefaultDeviceChanged capture role=%d device=\"%ls\" tid=%lu",
                    static_cast<int>(role), deviceId ? deviceId : L"", GetCurrentThreadId());
             if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
@@ -20874,16 +21338,19 @@ public:
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR deviceId, DWORD newState) override {
         Wh_Log(L"AudioScene: OnDeviceStateChanged state=0x%lx device=\"%ls\" tid=%lu",
                newState, deviceId ? deviceId : L"", GetCurrentThreadId());
+        g_selectedMicEndpointStale = true;
         if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR deviceId) override {
         Wh_Log(L"AudioScene: OnDeviceAdded device=\"%ls\" tid=%lu", deviceId ? deviceId : L"", GetCurrentThreadId());
+        g_selectedMicEndpointStale = true;
         if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR deviceId) override {
         Wh_Log(L"AudioScene: OnDeviceRemoved device=\"%ls\" tid=%lu", deviceId ? deviceId : L"", GetCurrentThreadId());
+        g_selectedMicEndpointStale = true;
         if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
         return S_OK;
     }
@@ -21037,7 +21504,9 @@ void ApplyMicMuteReading(bool muted, bool surface) {
         std::lock_guard lock(g_stateMutex);
         changed = g_state.micMute.muted != muted;
         g_state.micMute.muted = muted;
-        if (changed && surface) {
+        const bool surfacePill =
+            surface && GetTickCount64() >= g_micMutePillSuppressUntil.load(std::memory_order_relaxed);
+        if (changed && surfacePill) {
             g_state.micMute.active = true;
             g_state.micMute.missing = false;
             g_state.micMute.expiresAt = NowSeconds() + 1.8;
@@ -21047,9 +21516,11 @@ void ApplyMicMuteReading(bool muted, bool surface) {
         return;
     }
     g_layoutDirty = true;  // the collapsed island makes room for the dot
-    if (surface) {
+    const bool surfacePill =
+        surface && GetTickCount64() >= g_micMutePillSuppressUntil.load(std::memory_order_relaxed);
+    if (surfacePill) {
         TriggerNudge();
-    } else {
+    } else if (surface) {
         PostToOverlays(WM_APP_NEW_EVENT);
     }
 }
@@ -21080,14 +21551,6 @@ public:
     HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA data) override {
         if (data) {
             ApplyMicMuteReading(data->bMuted != FALSE, true);
-            // Keep the Volume dashboard's microphone row live through the
-            // callback instead of polling every 250 ms.
-            const int percent = ClampInt(static_cast<int>(data->fMasterVolume * 100.0f + 0.5f), 0, 100);
-            AudioScene::ApplySystemMicReading(percent, data->bMuted != FALSE);
-            if (g_audioSceneVisibleCount.load(std::memory_order_relaxed) > 0) {
-                g_layoutDirty = true;
-                PostToOverlays(WM_NULL);
-            }
         }
         return S_OK;
     }
@@ -21147,6 +21610,110 @@ void UnbindMicEndpoint() {
         g_micNotifyClient = nullptr;
     }
     g_micEndpointStale = true;
+}
+
+// ── Selected capture endpoint for the Volume scene ────────────────────────
+// The legacy default-mic callback above drives the mic-mute hotkey/dot. The
+// Volume scene can control a different capture device (chosen with its own
+// "Сменить" button), so it gets its own callback bound to the selected id.
+class SelectedMicNotifyClient final : public IAudioEndpointVolumeCallback {
+   public:
+    explicit SelectedMicNotifyClient(std::wstring deviceId) : deviceId_(std::move(deviceId)) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG refs = InterlockedDecrement(&refs_);
+        if (refs == 0) delete this;
+        return refs;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioEndpointVolumeCallback)) {
+            *ppv = static_cast<IAudioEndpointVolumeCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA data) override {
+        if (data) {
+            const int percent = ClampInt(static_cast<int>(data->fMasterVolume * 100.0f + 0.5f), 0, 100);
+            if (AudioScene::ApplySystemMicReading(deviceId_, percent, data->bMuted != FALSE) &&
+                g_audioSceneVisibleCount.load(std::memory_order_relaxed) > 0) {
+                g_layoutDirty = true;
+                PostToOverlays(WM_NULL);
+            }
+        }
+        return S_OK;
+    }
+
+   private:
+    std::wstring deviceId_;
+    LONG refs_ = 1;
+};
+
+// Owned by the primary render thread, like g_endpointVolume/g_micEndpointVolume.
+ComPtr<IAudioEndpointVolume> g_selectedMicEndpointVolume;
+SelectedMicNotifyClient* g_selectedMicNotifyClient = nullptr;
+std::wstring g_selectedMicBoundId;
+
+void UnbindSelectedMicEndpoint() {
+    if (g_selectedMicEndpointVolume && g_selectedMicNotifyClient) {
+        g_selectedMicEndpointVolume->UnregisterControlChangeNotify(g_selectedMicNotifyClient);
+    }
+    g_selectedMicEndpointVolume.Reset();
+    if (g_selectedMicNotifyClient) {
+        g_selectedMicNotifyClient->Release();
+        g_selectedMicNotifyClient = nullptr;
+    }
+    g_selectedMicBoundId.clear();
+    g_selectedMicEndpointStale = true;
+}
+
+void BindSelectedMicEndpoint() {
+    if (!g_volumeEnumerator) return;
+    const AudioScene::State selected = AudioScene::Get();
+    if (selected.inputId.empty()) {
+        if (g_selectedMicEndpointVolume || g_selectedMicNotifyClient) UnbindSelectedMicEndpoint();
+        g_selectedMicEndpointStale = false;
+        return;
+    }
+    if (!g_selectedMicEndpointStale.exchange(false) && g_selectedMicEndpointVolume &&
+        g_selectedMicNotifyClient && _wcsicmp(g_selectedMicBoundId.c_str(), selected.inputId.c_str()) == 0) {
+        return;
+    }
+    if (g_selectedMicEndpointVolume && g_selectedMicNotifyClient) {
+        g_selectedMicEndpointVolume->UnregisterControlChangeNotify(g_selectedMicNotifyClient);
+    }
+    g_selectedMicEndpointVolume.Reset();
+    if (g_selectedMicNotifyClient) {
+        g_selectedMicNotifyClient->Release();
+        g_selectedMicNotifyClient = nullptr;
+    }
+    g_selectedMicBoundId.clear();
+
+    ComPtr<IMMDevice> device;
+    HRESULT hr = g_volumeEnumerator->GetDevice(selected.inputId.c_str(), &device);
+    if (SUCCEEDED(hr) && device) {
+        hr = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                              reinterpret_cast<void**>(g_selectedMicEndpointVolume.GetAddressOf()));
+    }
+    if (SUCCEEDED(hr) && g_selectedMicEndpointVolume) {
+        g_selectedMicNotifyClient = new SelectedMicNotifyClient(selected.inputId);
+        hr = g_selectedMicEndpointVolume->RegisterControlChangeNotify(g_selectedMicNotifyClient);
+        if (SUCCEEDED(hr)) {
+            g_selectedMicBoundId = selected.inputId;
+        } else {
+            g_selectedMicEndpointVolume.Reset();
+            g_selectedMicNotifyClient->Release();
+            g_selectedMicNotifyClient = nullptr;
+        }
+    } else if (g_selectedMicEndpointVolume) {
+        g_selectedMicEndpointVolume.Reset();
+    }
+    Wh_Log(L"AudioScene: BindSelectedMicEndpoint device=\"%ls\" hr=0x%08lX ok=%d tid=%lu",
+           selected.inputId.c_str(), static_cast<unsigned long>(hr),
+           g_selectedMicNotifyClient ? 1 : 0, GetCurrentThreadId());
 }
 
 // Per-metric sample mask for UpdateSystemSnapshot: the render loop (SRM)
@@ -21302,9 +21869,17 @@ void UpdateSystemSnapshot(unsigned metrics) {
     }
 
     std::lock_guard lock(g_stateMutex);
-    // Volume is owned by ApplyVolumeReading and may have moved since `next` was copied.
+    // Volume and battery are owned by the render/audio callbacks and may have
+    // moved since `next` was copied; keep the latest values when committing.
     next.volumePercent = g_state.system.volumePercent;
     next.volumeMuted = g_state.system.volumeMuted;
+    next.batteryPresent = g_state.system.batteryPresent;
+    next.batteryPercent = g_state.system.batteryPercent;
+    next.batteryStatus = g_state.system.batteryStatus;
+    next.batterySecondsRemaining = g_state.system.batterySecondsRemaining;
+    next.batteryReliableTime = g_state.system.batteryReliableTime;
+    next.batteryLowFlag = g_state.system.batteryLowFlag;
+    next.batteryCriticalFlag = g_state.system.batteryCriticalFlag;
     g_state.system = next;
     g_state.muted = next.volumeMuted;
 }
@@ -27581,7 +28156,11 @@ class Renderer {
             DrawBluetoothAlertChrome(rect, radius, state.bluetoothDevice.alertLevel, now, settings);
         }
 
-        if (activity.kind == IslandKind::BatteryLow) {
+        const bool batteryWarningOutline =
+            activity.kind == IslandKind::BatteryLow &&
+            (state.battery.active || state.battery.alertLow || state.battery.alertCritical ||
+             (!state.battery.alertActive && state.battery.low));
+        if (batteryWarningOutline) {
             const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(now * 2.0 * 3.14159265 * 2.1));
             redBrush_->SetOpacity(0.45f + 0.45f * pulse);
             DrawIslandShape(rect, radius, settings.w11Style, settings.notchStyle, redBrush_.Get(), 2.0f);
@@ -28443,6 +29022,21 @@ class Renderer {
                 for (int i = 0; i < 3; ++i) {
                     const float y = c.y - 0.22f * s + static_cast<float>(i) * 0.22f * s;
                     target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(c.x, y), 0.36f * s, 0.12f * s), brush, stroke * 0.9f);
+                }
+                break;
+            }
+            case 9: {  // battery: rounded cell with terminal and charge bars
+                const D2D1_RECT_F body = D2D1::RectF(c.x - 0.40f * s, c.y - 0.24f * s,
+                                                     c.x + 0.34f * s, c.y + 0.24f * s);
+                target_->DrawRoundedRectangle(D2D1::RoundedRect(body, 0.07f * s, 0.07f * s), brush, stroke);
+                target_->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(c.x + 0.34f * s, c.y - 0.11f * s, c.x + 0.44f * s, c.y + 0.11f * s),
+                                      0.03f * s, 0.03f * s), brush);
+                for (int i = 0; i < 3; ++i) {
+                    const float x = c.x - 0.26f * s + static_cast<float>(i) * 0.17f * s;
+                    target_->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(x, c.y - 0.12f * s, x + 0.11f * s, c.y + 0.12f * s),
+                                          0.025f * s, 0.025f * s), brush);
                 }
                 break;
             }
@@ -30119,21 +30713,46 @@ class Renderer {
             DrawBluetoothCategoryIcon(D2D1::RectF(row.left + 6.0f * scale, row.top, row.left + 30.0f * scale, row.bottom),
                                       dev.category);
             const bool batteryShown = settings.bluetoothShowBattery;
-            const bool hasBattery = batteryShown && dev.battery >= 0;
-            const float rightW = (hasBattery ? 74.0f : (batteryShown ? 104.0f : 80.0f)) * scale;
-            const D2D1_RECT_F nameRect = D2D1::RectF(row.left + 34.0f * scale, row.top,
-                                                      row.right - rightW - 6.0f * scale, row.bottom);
+            const bool hasBattery = batteryShown && dev.battery.HasPercent();
+            // Lightning is reserved for an explicitly confirmed charging status;
+            // the growth estimate is labelled as an estimate (text only).
+            const bool confirmedCharging = hasBattery && BtBattery::IsConfirmedCharging(dev.battery.charge);
+            const float rightW = batteryShown
+                                     ? (hasBattery ? (confirmedCharging ? 90.0f : 74.0f) * scale : 0.0f)
+                                     : 80.0f * scale;
+            const float textLeft = row.left + 34.0f * scale;
+            const float textRight = row.right - (rightW > 0.0f ? rightW + 6.0f * scale : 10.0f * scale);
             if (smallTextFormat_) {
                 smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 textBrush_->SetOpacity(0.94f);
-                target_->DrawTextW(dev.name.c_str(), static_cast<UINT32>(dev.name.size()), smallTextFormat_.Get(),
-                                   nameRect, textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                if (batteryShown) {
+                    // Two compact lines in the existing row style: device name
+                    // above, truthful charge status below (never inferred).
+                    target_->DrawTextW(dev.name.c_str(), static_cast<UINT32>(dev.name.size()),
+                                       smallTextFormat_.Get(),
+                                       D2D1::RectF(textLeft, row.top + 0.5f * scale, textRight,
+                                                   row.top + 14.5f * scale),
+                                       textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    mutedBrush_->SetOpacity(0.72f);
+                    const wchar_t* statusLabel = dev.battery.Label();
+                    target_->DrawTextW(statusLabel, static_cast<UINT32>(wcslen(statusLabel)),
+                                       smallTextFormat_.Get(),
+                                       D2D1::RectF(textLeft, row.top + 15.5f * scale, textRight,
+                                                   row.bottom - 0.5f * scale),
+                                       mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                } else {
+                    target_->DrawTextW(dev.name.c_str(), static_cast<UINT32>(dev.name.size()),
+                                       smallTextFormat_.Get(),
+                                       D2D1::RectF(textLeft, row.top, textRight, row.bottom),
+                                       textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
             }
 
             const float cy = (row.top + row.bottom) * 0.5f;
             if (hasBattery) {
                 // A small battery: body, nub and a fill that turns red at 20% or below.
-                const bool low = dev.battery <= 20;
+                const int batteryPercent = dev.battery.percent;
+                const bool low = batteryPercent <= 20;
                 const float bw = 20.0f * scale, bh = 10.0f * scale;
                 const float bx = row.right - 10.0f * scale - bw - 2.0f * scale;
                 const D2D1_RECT_F body = D2D1::RectF(bx, cy - bh * 0.5f, bx + bw, cy + bh * 0.5f);
@@ -30145,7 +30764,7 @@ class Renderer {
                     target_->DrawRoundedRectangle(D2D1::RoundedRect(body, 2.5f * scale, 2.5f * scale), outline.Get(), 1.0f);
                     target_->FillRectangle(D2D1::RectF(body.right + 1.0f * scale, cy - 2.5f * scale,
                                                        body.right + 2.5f * scale, cy + 2.5f * scale), outline.Get());
-                    const float inner = (bw - 4.0f * scale) * Clamp(dev.battery / 100.0f, 0.0f, 1.0f);
+                    const float inner = (bw - 4.0f * scale) * Clamp(batteryPercent / 100.0f, 0.0f, 1.0f);
                     if (inner > 0.5f) {
                         target_->FillRoundedRectangle(
                             D2D1::RoundedRect(D2D1::RectF(body.left + 2.0f * scale, body.top + 2.0f * scale,
@@ -30154,8 +30773,31 @@ class Renderer {
                             fill.Get());
                     }
                 }
+                if (confirmedCharging) {
+                    // Small vector lightning bolt left of the percentage. Drawn
+                    // only when Windows/device explicitly confirmed charging.
+                    if (ID2D1SolidColorBrush* bolt = AcquireBrush(WithAlpha(material_.accent, 0.96f))) {
+                        const float s = 11.0f * scale;
+                        const D2D1_POINT_2F c = D2D1::Point2F(row.right - rightW + 11.0f * scale, cy);
+                        ComPtr<ID2D1PathGeometry> geo;
+                        ComPtr<ID2D1GeometrySink> sink;
+                        if (d2dFactory_ && SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo)) && geo &&
+                            SUCCEEDED(geo->Open(&sink)) && sink) {
+                            sink->BeginFigure(D2D1::Point2F(c.x + 0.10f * s, c.y - 0.55f * s),
+                                              D2D1_FIGURE_BEGIN_FILLED);
+                            sink->AddLine(D2D1::Point2F(c.x - 0.38f * s, c.y + 0.06f * s));
+                            sink->AddLine(D2D1::Point2F(c.x - 0.02f * s, c.y + 0.06f * s));
+                            sink->AddLine(D2D1::Point2F(c.x - 0.12f * s, c.y + 0.55f * s));
+                            sink->AddLine(D2D1::Point2F(c.x + 0.38f * s, c.y - 0.10f * s));
+                            sink->AddLine(D2D1::Point2F(c.x + 0.02f * s, c.y - 0.10f * s));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sink->Close();
+                            target_->FillGeometry(geo.Get(), bolt);
+                        }
+                    }
+                }
                 wchar_t pct[16] = {};
-                swprintf_s(pct, L"%d%%", dev.battery);
+                swprintf_s(pct, L"%d%%", batteryPercent);
                 if (smallTextFormat_) {
                     smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                     textBrush_->SetOpacity(0.92f);
@@ -30164,8 +30806,8 @@ class Renderer {
                                        textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
                     smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
-            } else if (smallTextFormat_) {
-                const wchar_t* label = batteryShown ? L"Неизвестно" : Loc(L"Connected");
+            } else if (!batteryShown && smallTextFormat_) {
+                const wchar_t* label = Loc(L"Connected");
                 smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 mutedBrush_->SetOpacity(0.70f);
                 target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), smallTextFormat_.Get(),
@@ -30301,6 +30943,8 @@ class Renderer {
         const float x1 = rect.right - VolumeLayout::kPadX * scale;
         const float btnL = rect.left + VolumeLayout::kRowBtnLeft * scale;
         const float btnR = rect.left + VolumeLayout::kRowBtnRight * scale;
+        const bool micPresent = !audio.inputId.empty() && !audio.inputName.empty();
+        const bool micReady = micPresent && audio.micAvailable;
 
         // Header: title on the left, live percentage on the right.
         if (boldTextFormat_) {
@@ -30327,19 +30971,20 @@ class Renderer {
         // dark-on-light), never an opaque wash: textPrimary would vanish on an
         // opaque light chip in the dark theme. Accent chips carry dark ink so
         // the label stays readable on every accent colour.
-        auto drawButton = [&](const D2D1_RECT_F& r, const wchar_t* label, bool active) {
+        auto drawButton = [&](const D2D1_RECT_F& r, const wchar_t* label, bool active, bool enabled = true) {
             ComPtr<ID2D1SolidColorBrush> fill;
-            const D2D1_COLOR_F c = active ? D2D1::ColorF(material_.accent.r, material_.accent.g, material_.accent.b, 0.92f)
-                                          : D2D1::ColorF(material_.raisedStrong.r, material_.raisedStrong.g,
-                                                         material_.raisedStrong.b, material_.raisedStrong.a);
+            D2D1_COLOR_F c = active ? D2D1::ColorF(material_.accent.r, material_.accent.g, material_.accent.b, 0.92f)
+                                    : D2D1::ColorF(material_.raisedStrong.r, material_.raisedStrong.g,
+                                                   material_.raisedStrong.b, material_.raisedStrong.a);
+            if (!enabled) c.a *= 0.45f;
             if (SUCCEEDED(target_->CreateSolidColorBrush(c, &fill)) && fill) {
                 target_->FillRoundedRectangle(D2D1::RoundedRect(r, 7.0f * scale, 7.0f * scale), fill.Get());
             }
             ComPtr<ID2D1SolidColorBrush> ink;
             if (active) {
-                target_->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.07f, 0.09f, 0.96f), &ink);
+                target_->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.07f, 0.09f, enabled ? 0.96f : 0.45f), &ink);
             } else {
-                target_->CreateSolidColorBrush(WithAlpha(material_.textPrimary, 0.94f * settingsOpacity_), &ink);
+                target_->CreateSolidColorBrush(WithAlpha(material_.textPrimary, (enabled ? 0.94f : 0.38f) * settingsOpacity_), &ink);
             }
             if (smallTextFormat_ && ink) {
                 smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -30457,7 +31102,7 @@ class Renderer {
             mutedBrush_->SetOpacity(0.72f);
             const std::wstring outLine = L"Вывод: " + outName;
             target_->DrawTextW(outLine.c_str(), static_cast<UINT32>(outLine.size()), smallTextFormat_.Get(),
-                               D2D1::RectF(x0, rect.top + 28.0f * scale, btnL - 6.0f * scale, rect.top + 46.0f * scale),
+                               D2D1::RectF(x0, rect.top + 28.0f * scale, btnL - 6.0f * scale, rect.top + 44.0f * scale),
                                mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         }
@@ -30491,6 +31136,146 @@ class Renderer {
 
         drawMuteIcon(D2D1::RectF(btnL, rect.top + VolumeLayout::kMuteTop * scale, btnR,
                                  rect.top + VolumeLayout::kMuteBottom * scale));
+
+        // ---- Microphone block (independent from output volume) ------------
+        if (ID2D1SolidColorBrush* divider = AcquireBrush(WithAlpha(material_.textPrimary, 0.12f * settingsOpacity_))) {
+            const float dy = rect.top + VolumeLayout::kDividerY * scale;
+            target_->DrawLine(D2D1::Point2F(x0, dy), D2D1::Point2F(x1, dy), divider,
+                              std::max(1.0f, scale));
+        }
+
+        // Microphone icon: capsule + stand; muted uses the same accent-filled,
+        // crossed-out treatment as the output mute button, while "no device"
+        // is greyed out and disabled.
+        auto drawMicMuteIcon = [&](const D2D1_RECT_F& r) {
+            const bool muted = micReady && audio.micMuted;
+            const D2D1_COLOR_F fillCol = !micReady
+                ? D2D1::ColorF(material_.raisedStrong.r, material_.raisedStrong.g, material_.raisedStrong.b, 0.35f)
+                : muted ? D2D1::ColorF(material_.accent.r, material_.accent.g, material_.accent.b, 0.92f)
+                        : D2D1::ColorF(material_.raisedStrong.r, material_.raisedStrong.g,
+                                       material_.raisedStrong.b, material_.raisedStrong.a);
+            ComPtr<ID2D1SolidColorBrush> fill;
+            if (SUCCEEDED(target_->CreateSolidColorBrush(fillCol, &fill)) && fill) {
+                target_->FillRoundedRectangle(D2D1::RoundedRect(r, 10.0f * scale, 10.0f * scale), fill.Get());
+            }
+            ComPtr<ID2D1SolidColorBrush> ink;
+            const D2D1_COLOR_F inkCol = !micReady
+                ? WithAlpha(material_.textSecondary, 0.38f * settingsOpacity_)
+                : muted ? D2D1::ColorF(0.06f, 0.07f, 0.09f, 0.96f)
+                        : WithAlpha(material_.textPrimary, 0.94f * settingsOpacity_);
+            if (FAILED(target_->CreateSolidColorBrush(inkCol, &ink)) || !ink) return;
+            const float cx = (r.left + r.right) * 0.5f;
+            const float cy = (r.top + r.bottom) * 0.5f;
+            const float u = scale;
+            ComPtr<ID2D1StrokeStyle> round;
+            if (d2dFactory_) {
+                const D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+                    D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+                d2dFactory_->CreateStrokeStyle(sp, nullptr, 0, &round);
+            }
+            // Capsule.
+            target_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx - 4.2f * u, cy - 13.0f * u, cx + 4.2f * u, cy + 2.0f * u),
+                                  4.2f * u, 4.2f * u), ink.Get());
+            // Cradle arc + stem + base.
+            if (d2dFactory_) {
+                ComPtr<ID2D1PathGeometry> cradle;
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&cradle)) && SUCCEEDED(cradle->Open(&sink))) {
+                    sink->BeginFigure(D2D1::Point2F(cx - 8.5f * u, cy - 1.0f * u), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(cx + 8.5f * u, cy - 1.0f * u),
+                                                  D2D1::SizeF(8.5f * u, 8.5f * u), 0.0f,
+                                                  D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink->Close();
+                    target_->DrawGeometry(cradle.Get(), ink.Get(), 2.4f * u, round.Get());
+                }
+            }
+            target_->DrawLine(D2D1::Point2F(cx, cy + 7.5f * u), D2D1::Point2F(cx, cy + 11.5f * u), ink.Get(),
+                              2.4f * u, round.Get());
+            target_->DrawLine(D2D1::Point2F(cx - 5.0f * u, cy + 11.5f * u),
+                              D2D1::Point2F(cx + 5.0f * u, cy + 11.5f * u), ink.Get(), 2.4f * u, round.Get());
+            if (muted) {
+                ComPtr<ID2D1SolidColorBrush> cut;
+                if (SUCCEEDED(target_->CreateSolidColorBrush(fillCol, &cut)) && cut) {
+                    const D2D1_POINT_2F a = D2D1::Point2F(cx - 13.0f * u, cy - 13.0f * u);
+                    const D2D1_POINT_2F b = D2D1::Point2F(cx + 13.0f * u, cy + 13.0f * u);
+                    target_->DrawLine(a, b, cut.Get(), 5.0f * u, round.Get());
+                    target_->DrawLine(a, b, ink.Get(), 2.4f * u, round.Get());
+                }
+            }
+        };
+
+        if (boldTextFormat_) {
+            boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            textBrush_->SetOpacity(0.96f);
+            const wchar_t* micTitle = L"Микрофон";
+            target_->DrawTextW(micTitle, static_cast<UINT32>(wcslen(micTitle)), boldTextFormat_.Get(),
+                               D2D1::RectF(x0, rect.top + VolumeLayout::kMicTitleTop * scale,
+                                           x1 - 70.0f * scale, rect.top + VolumeLayout::kMicTitleBottom * scale),
+                               textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            wchar_t micPctBuf[16] = {};
+            if (micReady) swprintf_s(micPctBuf, L"%d%%", audio.micPercent);
+            else wcscpy_s(micPctBuf, L"--");
+            ComPtr<ID2D1SolidColorBrush> micAccent;
+            const float alpha = !micReady ? 0.38f : (audio.micMuted ? 0.45f : 0.95f);
+            if (SUCCEEDED(target_->CreateSolidColorBrush(WithAlpha(material_.accent, alpha * settingsOpacity_), &micAccent)) &&
+                micAccent) {
+                target_->DrawTextW(micPctBuf, static_cast<UINT32>(wcslen(micPctBuf)), boldTextFormat_.Get(),
+                                   D2D1::RectF(x1 - 80.0f * scale, rect.top + VolumeLayout::kMicTitleTop * scale,
+                                               x1, rect.top + VolumeLayout::kMicTitleBottom * scale),
+                                   micAccent.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        if (smallTextFormat_) {
+            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            mutedBrush_->SetOpacity(micPresent ? 0.72f : 0.50f);
+            const std::wstring inLine = micPresent ? (L"Запись: " + audio.inputName) : std::wstring(L"Микрофон не найден");
+            target_->DrawTextW(inLine.c_str(), static_cast<UINT32>(inLine.size()), smallTextFormat_.Get(),
+                               D2D1::RectF(x0, rect.top + VolumeLayout::kMicDeviceTop * scale, btnL - 6.0f * scale,
+                                           rect.top + VolumeLayout::kMicDeviceBottom * scale),
+                               mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
+        drawButton(D2D1::RectF(btnL, rect.top + VolumeLayout::kMicCycleTop * scale, btnR,
+                               rect.top + VolumeLayout::kMicCycleBottom * scale),
+                   L"Сменить", false, audio.inputs.size() > 1 && micPresent);
+
+        // ---- Microphone level slider + percent mirror of the output slider
+        {
+            const float micFrac = micReady ? Clamp(audio.micPercent / 100.0f, 0.0f, 1.0f) : 0.0f;
+            const float micBarY = rect.top + VolumeLayout::kMicSliderY * scale;
+            if (ID2D1SolidColorBrush* track = AcquireBrush(WithAlpha(material_.textPrimary, micReady ? 0.16f : 0.08f))) {
+                target_->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(barL, micBarY - barHalf, barR, micBarY + barHalf),
+                                      1.5f * scale, 1.5f * scale), track);
+            }
+            if (micFrac > 0.0f) {
+                if (ID2D1SolidColorBrush* fill = AcquireBrush(WithAlpha(material_.accent, audio.micMuted ? 0.4f : 0.95f))) {
+                    target_->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(barL, micBarY - barHalf, barL + (barR - barL) * micFrac,
+                                                       micBarY + barHalf),
+                                          1.5f * scale, 1.5f * scale), fill);
+                }
+            }
+            if (micReady) {
+                ComPtr<ID2D1SolidColorBrush> micKnob;
+                if (SUCCEEDED(target_->CreateSolidColorBrush(
+                        WithAlpha(audio.micMuted ? material_.textSecondary : material_.accent, 0.98f), &micKnob)) &&
+                    micKnob) {
+                    target_->FillEllipse(
+                        D2D1::Ellipse(D2D1::Point2F(barL + (barR - barL) * micFrac, micBarY), 6.5f * scale, 6.5f * scale),
+                        micKnob.Get());
+                }
+            }
+        }
+
+        drawMicMuteIcon(D2D1::RectF(btnL, rect.top + VolumeLayout::kMicMuteTop * scale, btnR,
+                                    rect.top + VolumeLayout::kMicMuteBottom * scale));
 
         textBrush_->SetOpacity(0.96f);
         mutedBrush_->SetOpacity(0.75f);
@@ -30544,6 +31329,7 @@ class Renderer {
         // ("all" or one fixed drive). <deque> keeps pointers stable while
         // pushing, so HwMetric can point at the strings directly.
         std::deque<std::wstring> diskLabels, diskValues;
+        std::deque<std::wstring> batteryLabels, batteryValues;
 
         const float ramFraction = (state.system.memoryTotalGB > 0.01f)
             ? Clamp(state.system.memoryUsedGB / state.system.memoryTotalGB, 0.0f, 1.0f)
@@ -30554,6 +31340,7 @@ class Renderer {
             const wchar_t* label;
             const wchar_t* value;
             float fraction;  // negative means "no meaningful 0-100 scale"
+            bool battery = false;
         };
 
         // Cards are configurable: only the enabled metrics are placed in the
@@ -30595,6 +31382,35 @@ class Renderer {
                 metrics.push_back({8, diskLabels.back().c_str(), diskValues.back().c_str(), Clamp(used / 100.0f, 0.0f, 1.0f)});
             }
             // Explicit selection with no present drives selected: no disk card.
+        }
+        // Battery card: only when a real battery is present and the independent
+        // "Показывать заряд батареи" checkbox is on. Desktops never show 0%.
+        if (settings.hardwareShowBattery && state.system.batteryPresent) {
+            const BatteryCore::Status st = static_cast<BatteryCore::Status>(state.system.batteryStatus);
+            const wchar_t* statusText = L"Состояние неизвестно";
+            switch (st) {
+                case BatteryCore::Status::Charging: statusText = L"Заряжается"; break;
+                case BatteryCore::Status::OnBattery: statusText = L"От аккумулятора"; break;
+                case BatteryCore::Status::PluggedIn: statusText = L"Подключено к сети"; break;
+                default: break;
+            }
+            std::wstring value = state.system.batteryPercent >= 0
+                                     ? std::to_wstring(state.system.batteryPercent) + L"%"
+                                     : std::wstring(L"--");
+            if (state.system.batteryReliableTime && state.system.batterySecondsRemaining > 0) {
+                const int minutes = std::max(1, (state.system.batterySecondsRemaining + 59) / 60);
+                wchar_t timeBuf[32] = {};
+                if (minutes >= 60) swprintf_s(timeBuf, L"~%dч %02dм", minutes / 60, minutes % 60);
+                else swprintf_s(timeBuf, L"~%dм", minutes);
+                value += L" · ";
+                value += timeBuf;
+            }
+            batteryLabels.push_back(statusText);
+            batteryValues.push_back(value);
+            const float fraction = state.system.batteryPercent >= 0
+                                       ? Clamp(state.system.batteryPercent / 100.0f, 0.0f, 1.0f)
+                                       : -1.0f;
+            metrics.push_back({9, batteryLabels.back().c_str(), batteryValues.back().c_str(), fraction, true});
         }
 
         if (metrics.empty()) {
@@ -30642,7 +31458,11 @@ class Renderer {
             DrawCard(card, 9.0f * scale);
 
             const bool hasBar = m.fraction >= 0.0f;
-            const D2D1_COLOR_F tint = hasBar ? LoadStateColor(m.fraction) : material_.accent;
+            const D2D1_COLOR_F tint = m.battery
+                ? ((state.system.batteryLowFlag || state.system.batteryCriticalFlag)
+                       ? D2D1::ColorF(1.0f, 0.35f, 0.32f, 1.0f)
+                       : material_.accent)
+                : (hasBar ? LoadStateColor(m.fraction) : material_.accent);
 
             if (ID2D1SolidColorBrush* glyphBrush = AcquireBrush(WithAlpha(tint, 0.85f * settingsOpacity_))) {
                 DrawMetricGlyph(D2D1::Point2F(card.left + 16.0f * scale, card.top + 15.0f * scale),
@@ -37568,6 +38388,52 @@ class Renderer {
         const float bh = badgeSz * 0.44f;
         D2D1_RECT_F batRect = D2D1::RectF(bx, by, bx + bw, by + bh);
 
+        if (state.battery.alertActive) {
+            // System Monitor battery notification pill: distinct title/subtitle
+            // (low, critical, charger connected/disconnected).
+            const bool critical = state.battery.alertCritical;
+            const bool low = state.battery.alertLow;
+            const D2D1_COLOR_F accent = (critical || low) ? D2D1::ColorF(1.0f, 0.27f, 0.23f, 1.0f)
+                                                         : material_.accent;
+            ComPtr<ID2D1SolidColorBrush> border;
+            target_->CreateSolidColorBrush(WithAlpha(accent, 0.85f), &border);
+            if (border) {
+                target_->DrawRoundedRectangle(D2D1::RoundedRect(batRect, 2, 2), border.Get(), 1.5f);
+                D2D1_RECT_F nubRect = D2D1::RectF(batRect.right, cy - 3, batRect.right + 2.5f, cy + 3);
+                target_->FillRectangle(nubRect, border.Get());
+            }
+            const float pct = state.battery.alertPercent >= 0
+                                  ? Clamp(state.battery.alertPercent / 100.0f, 0.0f, 1.0f)
+                                  : 0.0f;
+            if (pct > 0.0f) {
+                D2D1_RECT_F fillRect = D2D1::RectF(batRect.left + 2, batRect.top + 2,
+                                                   batRect.left + 2 + (bw - 4) * pct, batRect.bottom - 2);
+                ComPtr<ID2D1SolidColorBrush> fill;
+                target_->CreateSolidColorBrush(WithAlpha(accent, 0.95f), &fill);
+                if (fill) target_->FillRoundedRectangle(D2D1::RoundedRect(fillRect, 1, 1), fill.Get());
+            }
+            const float tx = badge.right + 14.0f;
+            mutedBrush_->SetOpacity(0.62f);
+            if (smallTextFormat_) {
+                target_->DrawTextW(state.battery.alertTitle.c_str(),
+                                   static_cast<UINT32>(state.battery.alertTitle.size()),
+                                   smallTextFormat_.Get(),
+                                   D2D1::RectF(tx, cy - 18.0f, rect.right - 14.0f, cy - 3.0f),
+                                   mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            textBrush_->SetOpacity(0.96f);
+            if (textFormat_) {
+                target_->DrawTextW(state.battery.alertSubtitle.c_str(),
+                                   static_cast<UINT32>(state.battery.alertSubtitle.size()),
+                                   textFormat_.Get(),
+                                   D2D1::RectF(tx, cy - 3.0f, rect.right - 14.0f, cy + 17.0f),
+                                   textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            textBrush_->SetOpacity(0.90f);
+            mutedBrush_->SetOpacity(0.58f);
+            return;
+        }
+
         ComPtr<ID2D1SolidColorBrush> batBorder;
         target_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.85f), &batBorder);
         target_->DrawRoundedRectangle(D2D1::RoundedRect(batRect, 2, 2), batBorder.Get(), 1.5f);
@@ -37931,8 +38797,13 @@ Activity ActivityForKind(IslandKind kind, const Settings& settings, const Shared
             activity.height = 54.0f;
             break;
         case IslandKind::BatteryLow:
-            activity.width = 290.0f;
-            activity.height = 52.0f;
+            if (state.battery.alertActive) {
+                activity.width = 410.0f;
+                activity.height = 56.0f;
+            } else {
+                activity.width = 290.0f;
+                activity.height = 52.0f;
+            }
             break;
         case IslandKind::CapsLock:
             activity.width = 180.0f;
@@ -38063,6 +38934,11 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
     if (settings.battery && state.battery.active && now < state.battery.expiresAt) {
         activities.push_back(IslandKind::BatteryLow);
     }
+    // System Monitor battery notifications are independent of the legacy
+    // Modules.Battery OSD setting; they have their own persisted toggles.
+    if (state.battery.alertActive && now < state.battery.alertExpiresAt) {
+        activities.push_back(IslandKind::BatteryLow);
+    }
     if (settings.timerEnabled &&
         ((state.timer.justFinished && now < state.timer.finishedExpiresAt) ||
          state.timer.active)) {
@@ -38076,7 +38952,7 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
         activities.push_back(IslandKind::Media);
     }
 
-    if (g_volumeSceneDragging.load(std::memory_order_relaxed) ||
+    if (g_volumeSceneDragging.load(std::memory_order_relaxed) || g_micSceneDragging ||
         g_scrubbing.load(std::memory_order_relaxed)) {
         // An active slider drag must keep its surface stable: no transient pill
         // (volume OSD, clipboard, notification, timer, ...) may replace it.
@@ -41121,6 +41997,14 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         case WM_POWERBROADCAST: {
+            if (wParam == PBT_APMPOWERSTATUSCHANGE) {
+                // AC plug/unplug or battery percentage change: refresh the card
+                // and run the notification state machine immediately instead of
+                // waiting for the 15 s fallback poll.
+                UpdateBatterySnapshot();
+                g_layoutDirty = true;
+                return TRUE;
+            }
             if (wParam == PBT_APMRESUMESUSPEND || wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMECRITICAL) {
                 if (g_settingsChangedEvent) {
                     SetEvent(g_settingsChangedEvent);
@@ -41419,6 +42303,26 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         g_layoutDirty = true;
                         return 0;
                     }
+                    const AudioScene::State audio = AudioScene::Get();
+                    const float micFrac = VolumeMicSliderFractionAt(vp);
+                    if (micFrac >= 0.0f) {
+                        if (!audio.micAvailable || audio.inputId.empty()) {
+                            g_layoutDirty = true;
+                            return 0;  // disabled while no microphone is selected
+                        }
+                        s_touchStartTime = 0;
+                        {
+                            std::lock_guard lock(g_stateMutex);
+                            g_state.volume.active = false;
+                        }
+                        t_micDragAppliedPercent = -1;
+                        t_lastMicSceneApply = 0.0;
+                        g_micSceneDragging = true;
+                        ApplyMicSliderPercent(VolumePercentFromFraction(micFrac), true);
+                        SetCapture(hwnd);
+                        g_layoutDirty = true;
+                        return 0;
+                    }
                     const int btn = VolumeButtonAt(vp);
                     if (btn >= 0) {
                         {
@@ -41430,6 +42334,17 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             AudioScene::ToggleMute();
                         } else if (btn == 1) {
                             RequestAudioOutputCycle();
+                        } else if (btn == 2) {
+                            if (audio.micAvailable && !audio.inputId.empty()) {
+                                g_micMutePillSuppressUntil.store(GetTickCount64() + 600, std::memory_order_relaxed);
+                                AudioScene::ToggleSelectedMicMuted();
+                                g_selectedMicEndpointStale = true;
+                                if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+                            }
+                        } else if (btn == 3) {
+                            if (AudioScene::RequestNextInput()) {
+                                if (g_audioRefreshEvent) SetEvent(g_audioRefreshEvent);
+                            }
                         }
                         g_layoutDirty = true;
                         return 0;
@@ -41497,6 +42412,23 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             // Volume scene: keep tracking the slider even if the cursor drifts
             // vertically off the bar, clamped to 0..100%. The knob previews every
             // move; hardware writes are coalesced and the release commits the final value.
+            // Microphone slider drag uses the same clamped tracking and
+            // preview/coalesced hardware write scheme as the output slider.
+            if (g_micSceneDragging) {
+                const MediaContentPoint vp = MediaContentFromClient(xPos, yPos);
+                if (vp.valid) {
+                    const float frac = Clamp((vp.x - VolumeLayout::kOutSliderLeft) /
+                                                 (VolumeLayout::kOutSliderRight - VolumeLayout::kOutSliderLeft),
+                                             0.0f, 1.0f);
+                    const int pct = VolumePercentFromFraction(frac);
+                    if (pct != t_micDragPercent) {
+                        ApplyMicSliderPercent(pct, false);
+                        g_layoutDirty = true;
+                    }
+                }
+                return 0;
+            }
+
             if (g_volumeSceneDragging.load(std::memory_order_relaxed)) {
                 const MediaContentPoint vp = MediaContentFromClient(xPos, yPos);
                 if (vp.valid) {
@@ -41704,6 +42636,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     FinishVolumeSliderDrag(true);
                     g_layoutDirty = true;
                 }
+                if (g_micSceneDragging) {
+                    FinishMicSliderDrag(true);
+                    g_layoutDirty = true;
+                }
                 if (g_scrubbing.exchange(false)) {
                     g_mediaUserScrubActive.store(false, std::memory_order_relaxed);
                     g_layoutDirty = true;
@@ -41719,6 +42655,22 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_LBUTTONUP:
             {
+                if (g_micSceneDragging) {
+                    const MediaContentPoint vp = MediaContentFromClient(GET_X_LPARAM(lParam),
+                                                                        GET_Y_LPARAM(lParam));
+                    if (vp.valid && vp.height > MediaLayout::kExpandedMinHeight) {
+                        const float frac = Clamp((vp.x - VolumeLayout::kOutSliderLeft) /
+                                                     (VolumeLayout::kOutSliderRight - VolumeLayout::kOutSliderLeft),
+                                                 0.0f, 1.0f);
+                        const int pct = VolumePercentFromFraction(frac);
+                        if (pct != t_micDragPercent) ApplyMicSliderPercent(pct, false);
+                    }
+                    FinishMicSliderDrag(true);
+                    ReleaseCapture();
+                    g_layoutDirty = true;
+                    s_touchStartTime = 0;
+                    return 0;
+                }
                 if (g_volumeSceneDragging.load(std::memory_order_relaxed)) {
                     // Re-derive the final fraction from the release coordinates:
                     // the last WM_MOUSEMOVE can arrive after (or be coalesced
@@ -42181,7 +43133,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_MOUSEWHEEL: {
-            if (g_volumeSceneDragging.load(std::memory_order_relaxed) ||
+            if (g_volumeSceneDragging.load(std::memory_order_relaxed) || g_micSceneDragging ||
                 g_scrubbing.load(std::memory_order_relaxed)) {
                 return 0;  // an active slider drag owns the pointer; never switch scenes
             }
@@ -42702,6 +43654,7 @@ DWORD WINAPI RenderThreadProc(void* param) {
         if (primaryRole) {
             BindVolumeEndpoint();
             BindMicEndpoint();
+            BindSelectedMicEndpoint();
         }
 
         bool justUnhidden = false;
@@ -42926,6 +43879,10 @@ DWORD WINAPI RenderThreadProc(void* param) {
                 g_state.battery.active = false;
                 snapshot.battery.active = false;
             }
+            if (g_state.battery.alertActive && now >= g_state.battery.alertExpiresAt) {
+                g_state.battery.alertActive = false;
+                snapshot.battery.alertActive = false;
+            }
             if (g_state.device.active && now >= g_state.device.expiresAt) {
                 g_state.device.active = false;
                 snapshot.device.active = false;
@@ -43040,7 +43997,7 @@ DWORD WINAPI RenderThreadProc(void* param) {
 
         // While a slider is being dragged, pointer capture owns the interaction:
         // keep the island expanded even if the cursor leaves the pill rect.
-        if (g_volumeSceneDragging.load(std::memory_order_relaxed) ||
+        if (g_volumeSceneDragging.load(std::memory_order_relaxed) || g_micSceneDragging ||
             g_scrubbing.load(std::memory_order_relaxed)) {
             hover = true;
         }
@@ -43231,6 +44188,7 @@ DWORD WINAPI RenderThreadProc(void* param) {
             if (!pollBusy && now >= s_nextEndpointRetry) {
                 if (!g_endpointVolume) g_volumeEndpointStale = true;
                 if (!g_micEndpointVolume) g_micEndpointStale = true;
+                if (!g_selectedMicEndpointVolume && !AudioScene::Get().inputId.empty()) g_selectedMicEndpointStale = true;
                 s_nextEndpointRetry = now + 3.0;
             }
         }
@@ -43705,6 +44663,13 @@ DWORD WINAPI RenderThreadProc(void* param) {
         thread_local bool prevMuted = false;
         thread_local int prevBat = -1;
         thread_local bool prevCharging = false;
+        thread_local bool prevBatteryPresent = false;
+        thread_local int prevBatteryPercent = -2;
+        thread_local int prevBatteryStatus = -1;
+        thread_local int prevBatterySeconds = -2;
+        thread_local bool prevBatteryLow = false;
+        thread_local bool prevBatteryCritical = false;
+        thread_local bool prevBatteryAlert = false;
         thread_local std::wstring prevMediaTitle;
         thread_local bool prevPlaying = false;
 
@@ -43744,7 +44709,14 @@ DWORD WINAPI RenderThreadProc(void* param) {
             snapshot.system.volumeMuted != prevMuted ||
             snapshot.brightness.percent != prevBright ||
             snapshot.battery.percent != prevBat ||
-            snapshot.battery.charging != prevCharging) {
+            snapshot.battery.charging != prevCharging ||
+            snapshot.system.batteryPresent != prevBatteryPresent ||
+            snapshot.system.batteryPercent != prevBatteryPercent ||
+            snapshot.system.batteryStatus != prevBatteryStatus ||
+            snapshot.system.batterySecondsRemaining != prevBatterySeconds ||
+            snapshot.system.batteryLowFlag != prevBatteryLow ||
+            snapshot.system.batteryCriticalFlag != prevBatteryCritical ||
+            snapshot.battery.alertActive != prevBatteryAlert) {
             needsRender = true;
             prevArtGen = snapshot.media.artGeneration;
             prevSrcIconGen = snapshot.media.sourceIconGeneration;
@@ -43763,6 +44735,13 @@ DWORD WINAPI RenderThreadProc(void* param) {
             prevBright = snapshot.brightness.percent;
             prevBat = snapshot.battery.percent;
             prevCharging = snapshot.battery.charging;
+            prevBatteryPresent = snapshot.system.batteryPresent;
+            prevBatteryPercent = snapshot.system.batteryPercent;
+            prevBatteryStatus = snapshot.system.batteryStatus;
+            prevBatterySeconds = snapshot.system.batterySecondsRemaining;
+            prevBatteryLow = snapshot.system.batteryLowFlag;
+            prevBatteryCritical = snapshot.system.batteryCriticalFlag;
+            prevBatteryAlert = snapshot.battery.alertActive;
         }
 
         // Track whether Ctrl+hover click-through state changed so we re-render
@@ -43924,12 +44903,16 @@ DWORD WINAPI RenderThreadProc(void* param) {
     if (g_volumeSceneDragging.load(std::memory_order_relaxed)) {
         FinishVolumeSliderDrag(true);
     }
+    if (g_micSceneDragging) {
+        FinishMicSliderDrag(true);
+    }
     if (g_scrubbing.exchange(false, std::memory_order_relaxed)) {
         g_mediaUserScrubActive.store(false, std::memory_order_relaxed);
     }
     SetOverlayAudioSceneVisible(false);
     SetOverlaySysMonitorVisible(false);
     if (primaryRole) {
+        UnbindSelectedMicEndpoint();
         UnbindMicEndpoint();
         UnbindVolumeEndpoint();
     }
@@ -44925,6 +45908,13 @@ static void SeedDefaults() {
     set(L"Modules.HardwareNetUnits", L"kbs");
     set(L"Modules.HardwareRefreshMs", L"1000");
     set(L"Modules.HardwareDiskDrive", L"all");
+    set(L"Modules.HardwareShowBattery", L"1");
+    set(L"Modules.BatteryNotifyLow", L"1");
+    set(L"Modules.BatteryNotifyCritical", L"1");
+    set(L"Modules.BatteryLowPercent", L"20");
+    set(L"Modules.BatteryCriticalPercent", L"10");
+    set(L"Modules.BatteryNotifyChargerConnect", L"0");
+    set(L"Modules.BatteryNotifyChargerDisconnect", L"0");
     // Microphone activity indicator (muted dot mode 1 = show when muted and app uses mic)
     if (!has(L"Indicators.MicMutedDotMode")) WhCompat::SetString(L"Indicators.MicMutedDotMode", L"active");
     // Backdrop (Blur/Acrylic feature)

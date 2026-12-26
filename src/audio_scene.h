@@ -34,11 +34,14 @@ struct State {
     bool micMuted = false;
     bool micAvailable = false;
     std::wstring outputName;
-    std::wstring inputName;
+    std::wstring inputName;             // selected capture endpoint's friendly name
     std::vector<DeviceInfo> outputs;
     std::vector<DeviceInfo> inputs;
     int outputIndex = -1;
-    int inputIndex = -1;
+    int inputIndex = -1;                // selected capture endpoint's index in inputs
+    std::wstring defaultInputId;        // Windows default capture endpoint
+    std::wstring inputId;               // capture endpoint controlled by the Volume scene
+    bool inputUserSelected = false;     // user picked a non-default capture endpoint; keep it while present
     int outputFormFactor = -1;          // EndpointFormFactor of the default output (3 headphones, 1 speakers, ...)
     bool fxSoundActive = false;         // FxSound is running and routes the render output
 };
@@ -46,6 +49,10 @@ struct State {
 inline std::mutex g_mutex;
 inline State g_state;
 inline std::atomic<unsigned> g_revision{0};
+// UI-requested capture-device choice, consumed by the audio worker's Refresh()
+// so the COM round-trip and the visible state never race each other.
+inline std::wstring g_pendingInputId;
+inline bool g_hasPendingInput = false;
 
 inline State Get() {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -420,6 +427,20 @@ struct ComScope {
 inline bool Refresh() {
     ComScope com;
     State s;
+    std::wstring preferredInputId;
+    bool preferredUserSelected = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_hasPendingInput) {
+            preferredInputId = g_pendingInputId;
+            preferredUserSelected = true;
+            g_hasPendingInput = false;
+            g_pendingInputId.clear();
+        } else {
+            preferredInputId = g_state.inputId;
+            preferredUserSelected = g_state.inputUserSelected;
+        }
+    }
     bool defaultRenderIsFxSound = false;
     ComPtr<IMMDeviceEnumerator> en;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en) {
@@ -485,26 +506,59 @@ inline bool Refresh() {
             }
         }
 
-        ComPtr<IMMDevice> in;
-        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &in)) && in) {
-            s.inputName = DeviceNameOf(in.Get());
-            const std::wstring id = DeviceIdOf(in.Get());
+        // Windows default capture endpoint: used as the initial/fallback
+        // choice and remembered so the UI can tell whether the user picked a
+        // different device explicitly. We never change the Windows default.
+        ComPtr<IMMDevice> defaultIn;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &defaultIn)) && defaultIn) {
+            s.defaultInputId = DeviceIdOf(defaultIn.Get());
+        }
+
+        // Resolve the controlled capture endpoint: an explicit still-present
+        // user choice wins; otherwise follow the Windows default (or the first
+        // active device if Windows has no default console capture endpoint).
+        int selectedInput = -1;
+        if (preferredUserSelected && !preferredInputId.empty()) {
             for (size_t i = 0; i < s.inputs.size(); ++i) {
-                if (_wcsicmp(s.inputs[i].id.c_str(), id.c_str()) == 0) s.inputIndex = static_cast<int>(i);
-            }
-            ComPtr<IAudioEndpointVolume> vol;
-            if (SUCCEEDED(in->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
-                                       reinterpret_cast<void**>(vol.GetAddressOf()))) &&
-                vol) {
-                float scalar = 0.0f;
-                if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&scalar))) {
-                    if (scalar < 0.0f) scalar = 0.0f;
-                    if (scalar > 1.0f) scalar = 1.0f;
-                    s.micPercent = static_cast<int>(scalar * 100.0f + 0.5f);
-                    s.micAvailable = true;
+                if (_wcsicmp(s.inputs[i].id.c_str(), preferredInputId.c_str()) == 0) {
+                    selectedInput = static_cast<int>(i);
+                    break;
                 }
-                BOOL muted = FALSE;
-                if (SUCCEEDED(vol->GetMute(&muted))) s.micMuted = muted != FALSE;
+            }
+        }
+        if (selectedInput < 0 && !s.defaultInputId.empty()) {
+            for (size_t i = 0; i < s.inputs.size(); ++i) {
+                if (_wcsicmp(s.inputs[i].id.c_str(), s.defaultInputId.c_str()) == 0) {
+                    selectedInput = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (selectedInput < 0 && !s.inputs.empty()) selectedInput = 0;
+        if (selectedInput >= 0) {
+            s.inputIndex = selectedInput;
+            s.inputId = s.inputs[static_cast<size_t>(selectedInput)].id;
+            s.inputName = s.inputs[static_cast<size_t>(selectedInput)].name;
+            s.inputUserSelected = preferredUserSelected && !s.defaultInputId.empty() &&
+                                  _wcsicmp(s.inputId.c_str(), s.defaultInputId.c_str()) != 0 &&
+                                  !preferredInputId.empty() &&
+                                  _wcsicmp(s.inputId.c_str(), preferredInputId.c_str()) == 0;
+            ComPtr<IMMDevice> in;
+            if (SUCCEEDED(en->GetDevice(s.inputId.c_str(), &in)) && in) {
+                ComPtr<IAudioEndpointVolume> vol;
+                if (SUCCEEDED(in->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                           reinterpret_cast<void**>(vol.GetAddressOf()))) &&
+                    vol) {
+                    float scalar = 0.0f;
+                    if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&scalar))) {
+                        if (scalar < 0.0f) scalar = 0.0f;
+                        if (scalar > 1.0f) scalar = 1.0f;
+                        s.micPercent = static_cast<int>(scalar * 100.0f + 0.5f);
+                        s.micAvailable = true;
+                    }
+                    BOOL muted = FALSE;
+                    if (SUCCEEDED(vol->GetMute(&muted))) s.micMuted = muted != FALSE;
+                }
             }
         }
         bool hasFxSoundEndpoint = false;
@@ -539,9 +593,13 @@ inline bool Refresh() {
             std::lock_guard<std::mutex> lock(g_mutex);
             changed = s.masterPercent != g_state.masterPercent || s.muted != g_state.muted ||
                       s.micPercent != g_state.micPercent || s.micMuted != g_state.micMuted ||
+                      s.micAvailable != g_state.micAvailable ||
                       s.outputName != g_state.outputName || s.inputName != g_state.inputName ||
                       s.valid != g_state.valid || s.outputIndex != g_state.outputIndex ||
-                      s.inputIndex != g_state.inputIndex || s.outputFormFactor != g_state.outputFormFactor ||
+                      s.inputIndex != g_state.inputIndex || s.inputId != g_state.inputId ||
+                      s.defaultInputId != g_state.defaultInputId ||
+                      s.inputUserSelected != g_state.inputUserSelected ||
+                      s.outputFormFactor != g_state.outputFormFactor ||
                       s.fxSoundActive != g_state.fxSoundActive ||
                       !SameDeviceList(s.outputs, g_state.outputs) || !SameDeviceList(s.inputs, g_state.inputs);
             g_state = std::move(s);
@@ -549,10 +607,11 @@ inline bool Refresh() {
         g_revision.fetch_add(1, std::memory_order_relaxed);
         if (changed) {
             const State copy = Get();
-            Wh_Log(L"AudioScene: valid=%d master=%d muted=%d mic=%d/%d out=\"%ls\" idx=%d/%d formFactor=%d in=\"%ls\" outs=%zu ins=%zu",
+            Wh_Log(L"AudioScene: valid=%d master=%d muted=%d mic=%d/%d avail=%d out=\"%ls\" idx=%d/%d formFactor=%d in=\"%ls\" sel=%d user=%d ins=%zu",
                    copy.valid ? 1 : 0, copy.masterPercent, copy.muted ? 1 : 0, copy.micPercent,
-                   copy.micMuted ? 1 : 0, copy.outputName.c_str(), copy.outputIndex, copy.inputIndex,
-                   copy.outputFormFactor, copy.inputName.c_str(), copy.outputs.size(), copy.inputs.size());
+                   copy.micMuted ? 1 : 0, copy.micAvailable ? 1 : 0, copy.outputName.c_str(), copy.outputIndex,
+                   copy.inputIndex, copy.outputFormFactor, copy.inputName.c_str(),
+                   copy.inputIndex, copy.inputUserSelected ? 1 : 0, copy.inputs.size());
         }
         return changed;
     }
@@ -608,17 +667,21 @@ inline void ApplySystemReading(int percent, bool muted) {
     }
 }
 
-// Same fast path for the default microphone volume/mute callback, so the
-// microphone row never relies on a polling loop to stay current.
-inline void ApplySystemMicReading(int percent, bool muted) {
+// Same fast path for the selected microphone's endpoint-volume callback, so
+// the microphone row never relies on a polling loop to stay current. Ignored
+// when the callback's endpoint is no longer the one shown by the Volume scene.
+inline bool ApplySystemMicReading(const std::wstring& deviceId, int percent, bool muted) {
     percent = std::clamp(percent, 0, 100);
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (deviceId.empty() || _wcsicmp(g_state.inputId.c_str(), deviceId.c_str()) != 0) return false;
     if (g_state.micPercent != percent || g_state.micMuted != muted || !g_state.micAvailable) {
         g_state.micPercent = percent;
         g_state.micMuted = muted;
         g_state.micAvailable = true;
         g_revision.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
+    return false;
 }
 
 // Updates only the in-memory state (no COM / hardware write). Used while a
@@ -632,6 +695,50 @@ inline void PreviewMasterPercent(int pct) {
         g_state.valid = true;
         g_revision.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+// Same in-memory preview for the selected microphone slider. Writes to the
+// capture endpoint are coalesced separately by SetSelectedMicPercent().
+inline void PreviewMicPercent(int pct) {
+    pct = std::clamp(pct, 0, 100);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_state.micAvailable && g_state.micPercent != pct) {
+        g_state.micPercent = pct;
+        g_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Queues a capture-device choice for the audio worker. Does not change the
+// Windows default recording device and does not touch the output endpoint.
+inline bool RequestInputByIndex(int index) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (index < 0 || index >= static_cast<int>(g_state.inputs.size())) return false;
+    const std::wstring id = g_state.inputs[static_cast<size_t>(index)].id;
+    if (id.empty()) return false;
+    if (!g_hasPendingInput && g_state.inputId == id && g_state.inputIndex == index) return false;
+    g_pendingInputId = id;
+    g_hasPendingInput = true;
+    return true;
+}
+
+inline bool RequestNextInput() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_state.inputs.size() < 2) return false;
+    const int count = static_cast<int>(g_state.inputs.size());
+    int cur = g_state.inputIndex;
+    const std::wstring wanted = g_hasPendingInput ? g_pendingInputId : g_state.inputId;
+    for (int i = 0; i < count; ++i) {
+        if (_wcsicmp(g_state.inputs[static_cast<size_t>(i)].id.c_str(), wanted.c_str()) == 0) {
+            cur = i;  // current choice is the pending one
+            break;
+        }
+    }
+    const int next = (cur < 0) ? 0 : (cur + 1) % count;
+    const std::wstring id = g_state.inputs[static_cast<size_t>(next)].id;
+    if (id.empty() || (!g_hasPendingInput && id == g_state.inputId)) return false;
+    g_pendingInputId = id;
+    g_hasPendingInput = true;
+    return true;
 }
 
 inline bool SetMasterPercent(int pct) {
@@ -694,37 +801,83 @@ inline bool ToggleMute() {
     return SetMuted(!muted);
 }
 
-inline bool SetMicMuted(bool mute) {
+// Opens the capture endpoint currently selected in the Volume scene. Returns
+// false when no capture device is selected.
+inline bool OpenSelectedCapture(ComPtr<IMMDeviceEnumerator>& en, ComPtr<IMMDevice>& dev,
+                                ComPtr<IAudioEndpointVolume>& vol, std::wstring* idOut) {
+    std::wstring id;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        id = g_state.inputId;
+    }
+    if (idOut) *idOut = id;
+    if (id.empty()) return false;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en) return false;
+    if (FAILED(en->GetDevice(id.c_str(), &dev)) || !dev) return false;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                             reinterpret_cast<void**>(vol.GetAddressOf()))) ||
+        !vol) {
+        return false;
+    }
+    return true;
+}
+
+inline bool SetSelectedMicPercent(int pct) {
+    pct = std::clamp(pct, 0, 100);
     bool ok = false;
+    std::wstring deviceId;
     {
         ComScope com;
         ComPtr<IMMDeviceEnumerator> en;
         ComPtr<IMMDevice> dev;
         ComPtr<IAudioEndpointVolume> vol;
-        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) && en &&
-            SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev)) && dev &&
-            SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
-                                    reinterpret_cast<void**>(vol.GetAddressOf()))) &&
-            vol) {
-            ok = SUCCEEDED(vol->SetMute(mute ? TRUE : FALSE, nullptr));
+        if (OpenSelectedCapture(en, dev, vol, &deviceId) && vol) {
+            ok = SUCCEEDED(vol->SetMasterVolumeLevelScalar(pct / 100.0f, nullptr));
         }
     }
-    Wh_Log(L"AudioScene: SetMicMuted(%d) ok=%d", mute ? 1 : 0, ok ? 1 : 0);
+    Wh_Log(L"AudioScene: SetSelectedMicPercent(%d) ok=%d", pct, ok ? 1 : 0);
     if (ok) {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.micMuted = mute;
+        if (_wcsicmp(g_state.inputId.c_str(), deviceId.c_str()) == 0 && g_state.micAvailable) {
+            g_state.micPercent = pct;
+        }
     }
     g_revision.fetch_add(1, std::memory_order_relaxed);
     return ok;
 }
 
-inline bool ToggleMicMuted() {
+inline bool SetSelectedMicMuted(bool mute) {
+    bool ok = false;
+    std::wstring deviceId;
+    {
+        ComScope com;
+        ComPtr<IMMDeviceEnumerator> en;
+        ComPtr<IMMDevice> dev;
+        ComPtr<IAudioEndpointVolume> vol;
+        if (OpenSelectedCapture(en, dev, vol, &deviceId) && vol) {
+            ok = SUCCEEDED(vol->SetMute(mute ? TRUE : FALSE, nullptr));
+        }
+    }
+    Wh_Log(L"AudioScene: SetSelectedMicMuted(%d) ok=%d", mute ? 1 : 0, ok ? 1 : 0);
+    if (ok) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (_wcsicmp(g_state.inputId.c_str(), deviceId.c_str()) == 0) {
+            g_state.micMuted = mute;
+            g_state.micAvailable = true;
+        }
+    }
+    g_revision.fetch_add(1, std::memory_order_relaxed);
+    return ok;
+}
+
+inline bool ToggleSelectedMicMuted() {
     bool micMuted = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_state.inputId.empty()) return false;
         micMuted = g_state.micMuted;
     }
-    return SetMicMuted(!micMuted);
+    return SetSelectedMicMuted(!micMuted);
 }
 
 inline bool SetDefaultEndpoint(const std::wstring& deviceId, EDataFlow flow) {

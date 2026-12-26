@@ -35,8 +35,10 @@
 #include "scene_registry.h"
 #include "watch_clock_style.h"
 #include "updater.h"
+#include "battery_core.h"
 
 namespace Scenes = DeskPulse::Scenes;
+namespace BatteryCore = DeskPulse::BatteryCore;
 
 namespace SettingsUI {
 
@@ -491,7 +493,7 @@ inline float SwatchCenterX(int i) {
 // ── extra settings pages (Modules / Monitor / Bluetooth / Clipboard / Timer) ─
 // They share one generic list renderer: every page is a vertical list of
 // toggles, choices, numbers, buttons, edit fields and info notes.
-enum class PageRowType { Toggle, Choice, Number, Button, Info, Edit };
+enum class PageRowType { Toggle, Choice, Number, Button, Info, Edit, BatteryAlerts };
 enum class PageAction { None, Toggle, Cycle, Number, ClearClipboard, TimerPrimary, TimerReset, TimerSkip, SelectAllDisks, SelectNoDisks, UpdateCheck, UpdateDownload, UpdateCancelDownload, UpdateInstall, UpdateOpenRelease };
 
 inline HWND g_edit2 = nullptr;               // native edit for generic Edit rows (weather city / excluded apps)
@@ -538,9 +540,23 @@ struct PageRow {
     D2D1_RECT_F plusRect{};
     D2D1_RECT_F cbRect{};
     D2D1_RECT_F editRect{};
+    bool expanded = false;         // BatteryAlerts: hovered/pinned open
+    D2D1_RECT_F lowToggleRect{}, lowMinusRect{}, lowPlusRect{};
+    D2D1_RECT_F critToggleRect{}, critMinusRect{}, critPlusRect{};
+    D2D1_RECT_F connectToggleRect{}, disconnectToggleRect{};
 };
 inline std::vector<PageRow> g_pageRows;
 inline PageRow g_dropChoiceRow;  // snapshot of the generic Choice row whose dropdown is open
+// Hover-expandable "Уведомления о батарее" block on the System Monitor page.
+// The header click pins it open, so the settings do not depend on hover alone.
+inline bool g_batteryAlertsPinned = false;
+inline bool g_batteryAlertsHoverOpen = false;
+inline bool g_batteryAlertsMouseTracked = false;
+inline D2D1_RECT_F g_batteryAlertsHeaderRect{};
+inline D2D1_RECT_F g_batteryAlertsRegionRect{};
+inline constexpr float kBatteryAlertsHeaderH = 34.0f;
+inline constexpr float kBatteryAlertsBodyH = 98.0f;
+inline constexpr float kBatteryAlertsExpandedH = kBatteryAlertsHeaderH + kBatteryAlertsBodyH;
 
 inline int GenericRowId(int row, int sub = 0) { return 500 + row * 10 + sub; }
 inline int PageTabId(int page) { return 400 + page; }
@@ -661,6 +677,8 @@ inline void BuildPageRows() {
     g_pageRows.clear();
     g_genericEditActive = false;
     g_genericEditKey.clear();
+    g_batteryAlertsHeaderRect = {};
+    g_batteryAlertsRegionRect = {};
     if (g_page <= 0) return;
 
     auto toggle = [&](const wchar_t* key, const wchar_t* label, bool def = true) {
@@ -762,6 +780,14 @@ inline void BuildPageRows() {
             toggle(L"Modules.HardwareShowDisk", L"Показывать диски");
             toggle(L"Modules.HardwareShowNetUp", L"Показывать сеть: отдача (Net Up)");
             toggle(L"Modules.HardwareShowNetDown", L"Показывать сеть: загрузка (Net Down)");
+            toggle(L"Modules.HardwareShowBattery", L"Показывать заряд батареи");
+            {
+                PageRow r;
+                r.type = PageRowType::BatteryAlerts;
+                r.label = L"Уведомления о батарее";
+                r.expanded = g_batteryAlertsPinned || g_batteryAlertsHoverOpen;
+                g_pageRows.push_back(std::move(r));
+            }
             choice(L"Modules.HardwareNetUnits", L"Единицы сети",
                    {L"kbs", L"mbs"}, {L"КБ/с", L"МБ/с"}, L"kbs");
             number(L"Modules.HardwareRefreshMs", L"Частота обновления, мс", 250, 5000, 250, 1000);
@@ -910,7 +936,11 @@ inline void BuildPageRows() {
     for (PageRow& r : g_pageRows) {
         int lines = 1;
         if (r.type == PageRowType::Info) for (wchar_t c : r.label) if (c == L'\n') ++lines;
-        const float hDip = r.compact ? 24.0f : (r.type == PageRowType::Info) ? (lines > 1 ? 52.0f : 34.0f) : 34.0f;
+        float hDip = r.compact ? 24.0f : (r.type == PageRowType::Info) ? (lines > 1 ? 52.0f : 34.0f) : 34.0f;
+        if (r.type == PageRowType::BatteryAlerts) {
+            r.expanded = g_batteryAlertsPinned || g_batteryAlertsHoverOpen;
+            hDip = r.expanded ? kBatteryAlertsExpandedH : kBatteryAlertsHeaderH;
+        }
         r.rect = Rc(24.0f, y, 1096.0f, y + hDip);
         const D2D1_RECT_F& px = r.rect;
         const float cy = (px.top + px.bottom) * 0.5f;
@@ -928,6 +958,27 @@ inline void BuildPageRows() {
             g_genericEditActive = true;
         } else if (r.type == PageRowType::Choice) {
             r.choiceRect = D2D1::RectF(right - P(330.0f), px.top + P(4.0f), right - P(12.0f), px.bottom - P(4.0f));
+        } else if (r.type == PageRowType::BatteryAlerts) {
+            g_batteryAlertsHeaderRect = Rc(24.0f, y, 1096.0f, y + kBatteryAlertsHeaderH);
+            g_batteryAlertsRegionRect = r.rect;
+            if (r.expanded) {
+                const float bodyTop = y + kBatteryAlertsHeaderH;
+                const float row1 = bodyTop + 8.0f;
+                const float row2 = bodyTop + 42.0f;
+                const float col1 = 40.0f;
+                const float col2 = 560.0f;
+                // 0 header toggle (handled by HitTest before sub-rects)
+                // 1 low toggle, 2 low -, 3 low +, 4 critical toggle,
+                // 5 critical -, 6 critical +, 7 charger connect, 8 disconnect
+                r.lowToggleRect = Rc(col1, row1, col1 + 320.0f, row1 + 24.0f);
+                r.lowMinusRect = Rc(col1 + 352.0f, row1, col1 + 378.0f, row1 + 24.0f);
+                r.lowPlusRect = Rc(col1 + 448.0f, row1, col1 + 474.0f, row1 + 24.0f);
+                r.critToggleRect = Rc(col2, row1, col2 + 320.0f, row1 + 24.0f);
+                r.critMinusRect = Rc(col2 + 352.0f, row1, col2 + 378.0f, row1 + 24.0f);
+                r.critPlusRect = Rc(col2 + 448.0f, row1, col2 + 474.0f, row1 + 24.0f);
+                r.connectToggleRect = Rc(col1, row2, col1 + 500.0f, row2 + 24.0f);
+                r.disconnectToggleRect = Rc(col2, row2, col2 + 500.0f, row2 + 24.0f);
+            }
         }
         y += hDip + (r.compact ? 1.0f : 5.0f);
     }
@@ -967,6 +1018,53 @@ inline void HandleGenericClick(int rowIndex, int sub) {
     BuildPageRows();
     if (rowIndex < 0 || rowIndex >= static_cast<int>(g_pageRows.size())) return;
     const PageRow r = g_pageRows[static_cast<size_t>(rowIndex)];
+    if (r.type == PageRowType::BatteryAlerts) {
+        // 0 header (pin toggle), 1 low on/off, 2/3 low -/+, 4 critical on/off,
+        // 5/6 critical -/+, 7 charger connected, 8 charger disconnected.
+        auto toggleKey = [&](const wchar_t* key, bool def) {
+            PushSetting(key, GetBool(key, def) ? L"0" : L"1");
+        };
+        auto setLow = [&](int low) {
+            low = BatteryCore::ClampLowThreshold(low);
+            PushSetting(L"Modules.BatteryLowPercent", std::to_wstring(low));
+            const int crit = GetInt(L"Modules.BatteryCriticalPercent", BatteryCore::kCriticalThresholdDefault);
+            const int fixed = BatteryCore::ClampCriticalThreshold(low, crit);
+            if (fixed != crit) PushSetting(L"Modules.BatteryCriticalPercent", std::to_wstring(fixed));
+        };
+        auto setCritical = [&](int crit) {
+            const int low = BatteryCore::ClampLowThreshold(
+                GetInt(L"Modules.BatteryLowPercent", BatteryCore::kLowThresholdDefault));
+            crit = BatteryCore::ClampCriticalThreshold(low, crit);
+            PushSetting(L"Modules.BatteryCriticalPercent", std::to_wstring(crit));
+        };
+        switch (sub) {
+            case 0:
+                g_batteryAlertsPinned = !g_batteryAlertsPinned;
+                // A click on the header pins/unpins it; while the pointer is
+                // still on the header the hover state keeps it open.
+                g_batteryAlertsHoverOpen = InRect(g_batteryAlertsHeaderRect, g_mouse.x, g_mouse.y);
+                BuildPageRows();
+                break;
+            case 1: toggleKey(L"Modules.BatteryNotifyLow", true); break;
+            case 2:
+                setLow(GetInt(L"Modules.BatteryLowPercent", BatteryCore::kLowThresholdDefault) - 5);
+                break;
+            case 3:
+                setLow(GetInt(L"Modules.BatteryLowPercent", BatteryCore::kLowThresholdDefault) + 5);
+                break;
+            case 4: toggleKey(L"Modules.BatteryNotifyCritical", true); break;
+            case 5:
+                setCritical(GetInt(L"Modules.BatteryCriticalPercent", BatteryCore::kCriticalThresholdDefault) - 1);
+                break;
+            case 6:
+                setCritical(GetInt(L"Modules.BatteryCriticalPercent", BatteryCore::kCriticalThresholdDefault) + 1);
+                break;
+            case 7: toggleKey(L"Modules.BatteryNotifyChargerConnect", false); break;
+            case 8: toggleKey(L"Modules.BatteryNotifyChargerDisconnect", false); break;
+            default: break;
+        }
+        return;
+    }
     switch (r.action) {
         case PageAction::Toggle: {
             const std::wstring diskPrefix = L"Modules.HardwareDiskDrive@";
@@ -1891,6 +1989,21 @@ inline int HitTest(int x, int y) {
             }
             if (r.type == PageRowType::Edit) return ID_NONE;  // handled by the native edit control
             if (r.type == PageRowType::Info) return ID_NONE;
+            if (r.type == PageRowType::BatteryAlerts) {
+                if (r.expanded) {
+                    if (InRect(r.lowToggleRect, x, y)) return GenericRowId(i, 1);
+                    if (InRect(r.lowMinusRect, x, y)) return GenericRowId(i, 2);
+                    if (InRect(r.lowPlusRect, x, y)) return GenericRowId(i, 3);
+                    if (InRect(r.critToggleRect, x, y)) return GenericRowId(i, 4);
+                    if (InRect(r.critMinusRect, x, y)) return GenericRowId(i, 5);
+                    if (InRect(r.critPlusRect, x, y)) return GenericRowId(i, 6);
+                    if (InRect(r.connectToggleRect, x, y)) return GenericRowId(i, 7);
+                    if (InRect(r.disconnectToggleRect, x, y)) return GenericRowId(i, 8);
+                    // The body padding / text is not clickable; the header is.
+                    if (!InRect(g_batteryAlertsHeaderRect, x, y)) return ID_NONE;
+                }
+                return GenericRowId(i, 0);
+            }
             // Choice rows open their dropdown only from the selector field.
             if (r.type == PageRowType::Choice) return InRect(r.choiceRect, x, y) ? GenericRowId(i, 0) : ID_NONE;
             return GenericRowId(i, 0);
@@ -1939,6 +2052,9 @@ inline void SwitchPage(int page) {
     CloseDropdown();
     g_hot = 0;
     g_dropOpen = DropKind::None;
+    g_batteryAlertsPinned = false;
+    g_batteryAlertsHoverOpen = false;
+    g_batteryAlertsMouseTracked = false;
     BuildPageRows();
     if (g_page == 0) LoadRowsFromStore();
     if (g_wnd && IsWindow(g_wnd)) InvalidateRect(g_wnd, nullptr, FALSE);
@@ -2234,6 +2350,63 @@ inline void DrawGenericPage(const D2D1_COLOR_F& accent) {
         const bool sectionHot = g_hot == GenericRowId(i, 0);
         FillRRect(r.rect, P(10.0f), C(kColCard));
         StrokeRRect(r.rect, P(10.0f), sectionHot ? C(kColFieldBorder) : C(kColCardBorder), std::max(1.0f, P(1.0f)));
+        if (r.type == PageRowType::BatteryAlerts) {
+            const D2D1_RECT_F& hr = g_batteryAlertsHeaderRect;
+            DrawTxt(r.label, g_fmtBodyMid.Get(),
+                    D2D1::RectF(hr.left + P(16.0f), hr.top, hr.right - P(44.0f), hr.bottom), C(kColText));
+            const bool chevronHot = sectionHot || g_batteryAlertsPinned;
+            DrawChevron(hr.right - P(24.0f), (hr.top + hr.bottom) * 0.5f, P(4.5f), r.expanded, !r.expanded,
+                        chevronHot ? accent : C(kColMuted), std::max(1.4f, P(1.7f)));
+            if (r.expanded) {
+                auto drawSmallToggle = [&](const D2D1_RECT_F& box, const wchar_t* key, bool def,
+                                           const wchar_t* label) {
+                    const bool on = GetBool(key, def);
+                    const float cy = (box.top + box.bottom) * 0.5f;
+                    const float cs = P(18.0f);
+                    const D2D1_RECT_F cb = D2D1::RectF(box.left, cy - cs * 0.5f, box.left + cs, cy + cs * 0.5f);
+                    DrawCheckbox(on, true, cb, accent);
+                    DrawTxt(label, g_fmtSmallMid.Get(),
+                            D2D1::RectF(box.left + P(26.0f), box.top, box.right, box.bottom), C(kColText));
+                };
+                drawSmallToggle(r.lowToggleRect, L"Modules.BatteryNotifyLow", true,
+                                L"Уведомлять о низком заряде");
+                drawSmallToggle(r.critToggleRect, L"Modules.BatteryNotifyCritical", true,
+                                L"Критический заряд");
+                drawSmallToggle(r.connectToggleRect, L"Modules.BatteryNotifyChargerConnect", false,
+                                L"При подключении зарядного устройства");
+                drawSmallToggle(r.disconnectToggleRect, L"Modules.BatteryNotifyChargerDisconnect", false,
+                                L"При отключении зарядного устройства");
+                auto drawStepper = [&](const D2D1_RECT_F& minusRect, const D2D1_RECT_F& plusRect,
+                                       int minusSub, int plusSub, int value) {
+                    const bool mh = g_hot == GenericRowId(i, minusSub);
+                    const bool ph = g_hot == GenericRowId(i, plusSub);
+                    FillRRect(minusRect, P(6.0f), C(mh ? kColFieldHover : kColField));
+                    StrokeRRect(minusRect, P(6.0f), mh ? accent : C(kColFieldBorder),
+                                std::max(1.0f, P(1.0f)));
+                    FillRRect(plusRect, P(6.0f), C(ph ? kColFieldHover : kColField));
+                    StrokeRRect(plusRect, P(6.0f), ph ? accent : C(kColFieldBorder),
+                                std::max(1.0f, P(1.0f)));
+                    DrawTxt(L"−", g_fmtSmallBoldCenter.Get(), minusRect, mh ? accent : C(kColText));
+                    DrawTxt(L"+", g_fmtSmallBoldCenter.Get(), plusRect, ph ? accent : C(kColText));
+                    DrawTxt(std::to_wstring(value) + L"%", g_fmtSmallBoldCenter.Get(),
+                            D2D1::RectF(minusRect.right, minusRect.top, plusRect.left, plusRect.bottom), accent);
+                };
+                const int low = BatteryCore::ClampLowThreshold(
+                    GetInt(L"Modules.BatteryLowPercent", BatteryCore::kLowThresholdDefault));
+                const int crit = BatteryCore::ClampCriticalThreshold(
+                    low, GetInt(L"Modules.BatteryCriticalPercent", BatteryCore::kCriticalThresholdDefault));
+                drawStepper(r.lowMinusRect, r.lowPlusRect, 2, 3, low);
+                drawStepper(r.critMinusRect, r.critPlusRect, 5, 6, crit);
+                DrawTxt(L"Низкий заряд: 5–50% (по умолчанию 20%). Критический — ниже низкого. Уведомление — раз за цикл; повтор после зарядки выше порога на 5% или нового цикла.",
+                        g_fmtSmallMid.Get(),
+                        D2D1::RectF(r.rect.left + P(16.0f),
+                                    r.rect.top + P(kBatteryAlertsHeaderH + 74.0f),
+                                    r.rect.right - P(16.0f),
+                                    r.rect.top + P(kBatteryAlertsExpandedH)),
+                        C(kColMuted));
+            }
+            continue;
+        }
         const float labelRight = r.rect.left + P(410.0f);
         if (r.type != PageRowType::Button) {
             DrawTxt(r.label, g_fmtBodyMid.Get(),
@@ -2659,6 +2832,33 @@ inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_MOUSEMOVE: {
             const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
             g_mouse = {x, y};
+            if (!g_batteryAlertsMouseTracked) {
+                TRACKMOUSEEVENT tme = {};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                if (TrackMouseEvent(&tme)) g_batteryAlertsMouseTracked = true;
+            }
+            if (g_page == PageSystemMonitor && !g_activeSlider && g_dragRow < 0) {
+                // Hover-expand only while the cursor stays within the whole
+                // block (header + expanded body). Moving from the header into
+                // the body keeps it open; leaving the area collapses it unless
+                // the header was clicked to pin it.
+                BuildPageRows();
+                const bool wasOpen = g_batteryAlertsHoverOpen;
+                const bool inHeader = InRect(g_batteryAlertsHeaderRect, x, y);
+                const bool inRegion = InRect(g_batteryAlertsRegionRect, x, y);
+                if (inHeader || (wasOpen && inRegion)) {
+                    g_batteryAlertsHoverOpen = true;
+                } else if (!g_batteryAlertsPinned) {
+                    g_batteryAlertsHoverOpen = false;
+                }
+                if (g_batteryAlertsHoverOpen != wasOpen) {
+                    BuildPageRows();
+                    if (g_hot != 0) g_hot = 0;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
             if (g_activeSlider) {
                 UpdateSliderFromX(g_activeSlider, x, false);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -2694,7 +2894,11 @@ inline LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (g_hot != 0) { g_hot = 0; InvalidateRect(hwnd, nullptr, FALSE); }
+            g_batteryAlertsMouseTracked = false;
+            g_batteryAlertsHoverOpen = false;
+            if (g_page == PageSystemMonitor) BuildPageRows();
+            if (g_hot != 0) g_hot = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_LBUTTONDOWN: {
             SetFocus(hwnd);

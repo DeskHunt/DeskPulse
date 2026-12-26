@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.20)
-project(DeskPulse VERSION 1.1.4 LANGUAGES CXX RC)
-set(DESKPULSE_RELEASE_NAME "V.1.1.4")
+project(DeskPulse VERSION 1.1.5 LANGUAGES CXX RC)
+set(DESKPULSE_RELEASE_NAME "V.1.1.5")
 set(DESKPULSE_OFFICIAL_REPO "DeskHunt/DeskPulse")
 
 set(CMAKE_CXX_STANDARD 20)
@@ -110,4 +110,30 @@ if (DESKPULSE_BUILD_TESTS)
     endif()
     enable_testing()
     add_test(NAME DeskPulseCoreTests COMMAND DeskPulseCoreTests)
+
+    # Hardware / Core Audio availability probe (read-only; run manually).
+    # Not a CTest because its result depends on the machine's audio endpoints.
+    add_executable(DeskPulsePlatformProbe tests/platform_probe.cpp)
+    target_include_directories(DeskPulsePlatformProbe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(DeskPulsePlatformProbe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(DeskPulsePlatformProbe PRIVATE /W3 /EHsc /permissive- /Zc:__cplusplus /utf-8)
+    target_compile_definitions(DeskPulsePlatformProbe PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(DeskPulsePlatformProbe PRIVATE ole32)
+
+    # Development helper: changes the Windows default capture endpoint so
+    # external mute/level synchronization can be checked in a running build.
+    add_executable(DeskPulseAudioDefaultMicTool tests/audio_default_mic_tool.cpp)
+    target_include_directories(DeskPulseAudioDefaultMicTool PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(DeskPulseAudioDefaultMicTool PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(DeskPulseAudioDefaultMicTool PRIVATE /W3 /EHsc /permissive- /Zc:__cplusplus /utf-8)
+    target_compile_definitions(DeskPulseAudioDefaultMicTool PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(DeskPulseAudioDefaultMicTool PRIVATE ole32)
+
+    # Read-only Bluetooth battery/charging diagnostic probe.
+    add_executable(DeskPulseBluetoothProbe tests/bluetooth_battery_probe.cpp)
+    target_include_directories(DeskPulseBluetoothProbe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(DeskPulseBluetoothProbe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(DeskPulseBluetoothProbe PRIVATE /W3 /EHsc /permissive- /Zc:__cplusplus /utf-8)
+    target_compile_definitions(DeskPulseBluetoothProbe PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(DeskPulseBluetoothProbe PRIVATE setupapi hid ole32 windowsapp)
 endif()
